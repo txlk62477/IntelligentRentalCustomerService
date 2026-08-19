@@ -6,9 +6,11 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from langgraph.store.base import BaseStore
 
+from agent.common.booking_db import BookingDB, PostgresBookingDB
 from agent.common.database import SQLTools
 from agent.common.llm import build_chat_model
 from agent.general_qa import build_general_qa_graph
+from agent.rental_booking import build_rental_booking_graph
 from agent.rental_recommendation import build_rental_recommendation_graph
 from agent.node.customer_service import (
     CustomerServiceNodes,
@@ -27,6 +29,7 @@ def build_customer_service_graph(
     model_factory: Callable[[], Any] = build_chat_model,
     preference_model_factory: Callable[[], Any] | None = None,
     rental_sql_tools_factory: Callable[[Any], SQLTools] | None = None,
+    booking_db_factory: Callable[[], BookingDB] | None = None,
     store: BaseStore | None = None,
     name: str = "customer_service",
 ):
@@ -46,6 +49,12 @@ def build_customer_service_graph(
         include_preference_loading=False,
         name=f"{name}_rental_recommendation",
     )
+    rental_booking_subgraph = build_rental_booking_graph(
+        model_factory=model_factory,
+        booking_db_factory=booking_db_factory or PostgresBookingDB,
+        sql_tools_factory=rental_sql_tools_factory,
+        name=f"{name}_rental_booking",
+    )
 
     builder = StateGraph(CustomerServiceState)
     builder.add_node("load_preferences", load_preferences)
@@ -53,8 +62,8 @@ def build_customer_service_graph(
     builder.add_node("identify_intent", nodes.identify_intent)
     builder.add_node("general_qa", general_qa_subgraph)
     builder.add_node("recommend_rental", rental_recommendation_subgraph)
-    # 预订和历史订单仍保留路由位置，后续直接用真实子图替换空节点。
-    builder.add_node("reserve_rental_placeholder", empty_business_placeholder)
+    builder.add_node("reserve_rental", rental_booking_subgraph)
+    # 历史订单仍保留路由位置，后续用真实子图替换空节点。
     builder.add_node("order_history_placeholder", empty_business_placeholder)
     builder.add_node(
         "extract_preference_updates",
@@ -71,7 +80,7 @@ def build_customer_service_graph(
         {
             "general_qa": "general_qa",
             "recommend_rental": "recommend_rental",
-            "reserve_rental": "reserve_rental_placeholder",
+            "reserve_rental": "reserve_rental",
             "order_history": "order_history_placeholder",
         },
     )
@@ -83,7 +92,7 @@ def build_customer_service_graph(
         "extract_preference_updates",
     )
     builder.add_edge(
-        "reserve_rental_placeholder",
+        "reserve_rental",
         "extract_preference_updates",
     )
     builder.add_edge(

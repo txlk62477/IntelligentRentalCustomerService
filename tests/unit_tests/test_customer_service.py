@@ -11,6 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.runtime import Runtime
 from langgraph.store.memory import InMemoryStore
 
+from agent.common.booking_db import BookingCreateResult
 from agent.common.preferences import PREFERENCE_STORE_KEY, preference_namespace
 from agent.customer_service import (
     _route_customer_intent,
@@ -24,6 +25,7 @@ from agent.node.customer_service import (
 )
 from agent.node.database_query import SQLQueryPlan
 from agent.node.preferences import PreferenceExtractionDecision, load_preferences
+from agent.rental_booking import BookingInformation
 from agent.state.information_collection import RecommendInformation
 
 
@@ -106,6 +108,66 @@ class FakeCustomerSQLTools:
 
     def execute_query(self, query: str) -> str:
         return "[('测试房源', 2000, '合肥')]"
+
+
+class FakeBookingFlowModel:
+    """主图预订分支：意图识别 + 预订信息抽取 + SQL 规划。"""
+
+    def with_structured_output(self, schema, *, method=None):
+        class StructuredInvoker:
+            def invoke(self, _messages):
+                if schema is CustomerIntentDecision:
+                    return CustomerIntentDecision(
+                        intent="reserve_rental",
+                        reason="用户要求预订房源",
+                    )
+                if schema is BookingInformation:
+                    return BookingInformation(
+                        phone="13800138000",
+                        house_title="合肥北城一号院",
+                        check_in_date="2026-09-01",
+                        check_out_date="2026-09-05",
+                    )
+                if schema is SQLQueryPlan:
+                    return SQLQueryPlan.model_validate(
+                        {
+                            "select_columns": ["id", "title", "price"],
+                            "filter_groups": [
+                                {
+                                    "conditions": [
+                                        {
+                                            "column": "title",
+                                            "operator": "eq",
+                                            "value": "合肥北城一号院",
+                                        }
+                                    ]
+                                }
+                            ],
+                        }
+                    )
+                raise AssertionError(f"未处理的结构化类型：{schema}")
+
+        return StructuredInvoker()
+
+    def invoke(self, _messages):
+        return AIMessage(content="预订占位")
+
+
+class FakeBookingDB:
+    """预订子图使用的假写适配器，固定返回成功订单。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def create_booking(self, **kwargs) -> BookingCreateResult:
+        self.calls.append(kwargs)
+        return BookingCreateResult(
+            success=True,
+            order_no="11111111-2222-3333-4444-555555555555",
+            house_id=11000010001,
+            house_title="合肥北城一号院",
+            price=2200.0,
+        )
 
 
 class CustomerServiceNodeTests(unittest.TestCase):
@@ -204,7 +266,7 @@ class CustomerServiceGraphTests(unittest.TestCase):
                 "identify_intent",
                 "general_qa",
                 "recommend_rental",
-                "reserve_rental_placeholder",
+                "reserve_rental",
                 "order_history_placeholder",
                 "extract_preference_updates",
                 "save_preferences",
@@ -226,13 +288,10 @@ class CustomerServiceGraphTests(unittest.TestCase):
                 )
         self.assertEqual(_route_customer_intent({}), "general_qa")
 
-    def test_placeholder_branch_reaches_shared_preference_save(self) -> None:
-        model = FakeStructuredIntentModel(
-            CustomerIntentDecision(
-                intent="reserve_rental",
-                reason="用户要求预订房源",
-            )
-        )
+    def test_booking_branch_creates_order_then_reaches_preference_save(
+        self,
+    ) -> None:
+        model = FakeBookingFlowModel()
         store = InMemoryStore()
         store.put(
             preference_namespace("lk"),
@@ -248,8 +307,10 @@ class CustomerServiceGraphTests(unittest.TestCase):
                     reason="本轮没有明确租房条件",
                 )
             ),
+            rental_sql_tools_factory=lambda _model: FakeCustomerSQLTools(),
+            booking_db_factory=FakeBookingDB,
             store=store,
-            name="test_customer_service",
+            name="test_customer_service_booking",
         )
         result = graph.invoke(
             {
@@ -260,17 +321,17 @@ class CustomerServiceGraphTests(unittest.TestCase):
 
         self.assertEqual(result["customer_intent"], "reserve_rental")
         self.assertEqual(result["user_preferences"]["city"], "上海")
+        self.assertIn("预订成功", result["messages"][-1].content)
+        self.assertIn(
+            "11111111-2222-3333-4444-555555555555",
+            result["messages"][-1].content,
+        )
         self.assertFalse(result["preferences_saved"])
 
-    def test_placeholder_branch_extracts_and_saves_current_turn_preferences(
+    def test_booking_branch_extracts_and_saves_current_turn_preferences(
         self,
     ) -> None:
-        intent_model = FakeStructuredIntentModel(
-            CustomerIntentDecision(
-                intent="reserve_rental",
-                reason="用户要求预订房源",
-            )
-        )
+        intent_model = FakeBookingFlowModel()
         preference_model = FakeStructuredPreferenceModel(
             PreferenceExtractionDecision(
                 rental_related=True,
@@ -283,6 +344,8 @@ class CustomerServiceGraphTests(unittest.TestCase):
         graph = build_customer_service_graph(
             model_factory=lambda: intent_model,
             preference_model_factory=lambda: preference_model,
+            rental_sql_tools_factory=lambda _model: FakeCustomerSQLTools(),
+            booking_db_factory=FakeBookingDB,
             store=store,
             name="test_customer_service_preference_extraction",
         )
@@ -300,6 +363,11 @@ class CustomerServiceGraphTests(unittest.TestCase):
         self.assertTrue(result["preferences_saved"])
         self.assertEqual(result["user_preferences"]["city"], "合肥")
         self.assertEqual(result["preference_extraction_error"], "")
+        self.assertIn("预订成功", result["messages"][-1].content)
+        self.assertIn(
+            "11111111-2222-3333-4444-555555555555",
+            result["messages"][-1].content,
+        )
 
     def test_recommendation_subgraph_returns_answer_then_saves_preferences(
         self,
@@ -354,6 +422,10 @@ class CustomerServiceGraphTests(unittest.TestCase):
         self.assertEqual(
             config["graphs"]["rental_recommendation"],
             "./src/agent/rental_recommendation.py:rental_recommendation_graph",
+        )
+        self.assertEqual(
+            config["graphs"]["rental_booking"],
+            "./src/agent/rental_booking.py:rental_booking_graph",
         )
 
 
