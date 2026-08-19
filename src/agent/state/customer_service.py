@@ -20,6 +20,10 @@ CustomerIntent = Literal[
 class CustomerServiceState(GeneralQAState):
     """主图状态；完整消息由checkpoint保存，节点只补充路由和偏好数据。"""
 
+    # 用户身份：load_preferences 节点按 state → configurable → CHAT_USER_ID
+    # 顺序解析后写入，业务子图（预订/历史订单）直接继承此字段。
+    user_id: NotRequired[str | None]
+
     # 主图意图识别只读取最近几条消息，不执行完整的话题总结和向量召回。
     routing_messages: NotRequired[list[AnyMessage]]
     customer_intent: NotRequired[CustomerIntent]

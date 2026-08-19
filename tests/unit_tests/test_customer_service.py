@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.runtime import Runtime
 from langgraph.store.memory import InMemoryStore
 
-from agent.common.booking_db import BookingCreateResult
+from agent.common.booking_db import BookingCreateResult, OrderRecord
 from agent.common.preferences import PREFERENCE_STORE_KEY, preference_namespace
 from agent.customer_service import (
     _route_customer_intent,
@@ -24,6 +24,7 @@ from agent.node.customer_service import (
     empty_business_placeholder,
 )
 from agent.node.database_query import SQLQueryPlan
+from agent.node.order_history import OrderLimit
 from agent.node.preferences import PreferenceExtractionDecision, load_preferences
 from agent.rental_booking import BookingInformation
 from agent.state.information_collection import RecommendInformation
@@ -154,10 +155,12 @@ class FakeBookingFlowModel:
 
 
 class FakeBookingDB:
-    """预订子图使用的假写适配器，固定返回成功订单。"""
+    """预订与历史订单子图使用的假数据适配器。"""
 
-    def __init__(self) -> None:
+    def __init__(self, orders: list[OrderRecord] | None = None) -> None:
         self.calls: list[dict] = []
+        self.order_calls: list[dict] = []
+        self._orders = orders if orders is not None else []
 
     def create_booking(self, **kwargs) -> BookingCreateResult:
         self.calls.append(kwargs)
@@ -168,6 +171,31 @@ class FakeBookingDB:
             house_title="合肥北城一号院",
             price=2200.0,
         )
+
+    def list_recent_orders(self, *, user_id: str, limit: int) -> list[OrderRecord]:
+        self.order_calls.append({"user_id": user_id, "limit": limit})
+        return list(self._orders)
+
+
+class FakeOrderHistoryFlowModel:
+    """主图历史订单分支：意图识别 + 订单数量识别。"""
+
+    def with_structured_output(self, schema, *, method=None):
+        class StructuredInvoker:
+            def invoke(self, _messages):
+                if schema is CustomerIntentDecision:
+                    return CustomerIntentDecision(
+                        intent="order_history",
+                        reason="用户查询历史订单",
+                    )
+                if schema is OrderLimit:
+                    return OrderLimit(limit=None)
+                raise AssertionError(f"未处理的结构化类型：{schema}")
+
+        return StructuredInvoker()
+
+    def invoke(self, _messages):
+        return AIMessage(content="订单占位")
 
 
 class CustomerServiceNodeTests(unittest.TestCase):
@@ -267,7 +295,7 @@ class CustomerServiceGraphTests(unittest.TestCase):
                 "general_qa",
                 "recommend_rental",
                 "reserve_rental",
-                "order_history_placeholder",
+                "order_history",
                 "extract_preference_updates",
                 "save_preferences",
             }
@@ -313,10 +341,8 @@ class CustomerServiceGraphTests(unittest.TestCase):
             name="test_customer_service_booking",
         )
         result = graph.invoke(
-            {
-                "messages": [HumanMessage(content="帮我预订一套房")],
-                "user_id": "lk",
-            }
+            {"messages": [HumanMessage(content="帮我预订一套房")]},
+            {"configurable": {"user_id": "lk"}},
         )
 
         self.assertEqual(result["customer_intent"], "reserve_rental")
@@ -354,8 +380,8 @@ class CustomerServiceGraphTests(unittest.TestCase):
                 "messages": [
                     HumanMessage(content="我想预订一个合肥北城的房子")
                 ],
-                "user_id": "lk",
-            }
+            },
+            {"configurable": {"user_id": "lk"}},
         )
         item = store.get(preference_namespace("lk"), PREFERENCE_STORE_KEY)
         self.assertEqual(item.value["city"], "合肥")
@@ -368,6 +394,47 @@ class CustomerServiceGraphTests(unittest.TestCase):
             "11111111-2222-3333-4444-555555555555",
             result["messages"][-1].content,
         )
+
+    def test_order_history_branch_queries_orders_then_saves_preferences(
+        self,
+    ) -> None:
+        model = FakeOrderHistoryFlowModel()
+        orders = [
+            OrderRecord(
+                order_no="11111111-2222-3333-4444-555555555555",
+                house_id=11000010001,
+                house_title="合肥北城一号院",
+                phone="13800138000",
+                check_in_date="2026-09-01",
+                check_out_date="2026-09-05",
+                status="confirmed",
+                price=2200.0,
+            )
+        ]
+        store = InMemoryStore()
+        graph = build_customer_service_graph(
+            model_factory=lambda: model,
+            preference_model_factory=lambda: FakeStructuredPreferenceModel(
+                PreferenceExtractionDecision(
+                    rental_related=False,
+                    reason="本轮没有明确租房条件",
+                )
+            ),
+            booking_db_factory=lambda: FakeBookingDB(orders),
+            store=store,
+            name="test_customer_service_order_history",
+        )
+
+        result = graph.invoke(
+            {"messages": [HumanMessage(content="查看我的订单")]},
+            {"configurable": {"user_id": "lk"}},
+        )
+
+        self.assertEqual(result["customer_intent"], "order_history")
+        self.assertEqual(result["user_id"], "lk")
+        self.assertIn("您最近的 1 笔订单", result["messages"][-1].content)
+        self.assertIn("合肥北城一号院", result["messages"][-1].content)
+        self.assertFalse(result["preferences_saved"])
 
     def test_recommendation_subgraph_returns_answer_then_saves_preferences(
         self,
@@ -426,6 +493,10 @@ class CustomerServiceGraphTests(unittest.TestCase):
         self.assertEqual(
             config["graphs"]["rental_booking"],
             "./src/agent/rental_booking.py:rental_booking_graph",
+        )
+        self.assertEqual(
+            config["graphs"]["order_history"],
+            "./src/agent/order_history.py:order_history_graph",
         )
 
 

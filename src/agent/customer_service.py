@@ -10,12 +10,10 @@ from agent.common.booking_db import BookingDB, PostgresBookingDB
 from agent.common.database import SQLTools
 from agent.common.llm import build_chat_model
 from agent.general_qa import build_general_qa_graph
+from agent.order_history import build_order_history_graph
 from agent.rental_booking import build_rental_booking_graph
 from agent.rental_recommendation import build_rental_recommendation_graph
-from agent.node.customer_service import (
-    CustomerServiceNodes,
-    empty_business_placeholder,
-)
+from agent.node.customer_service import CustomerServiceNodes
 from agent.node.preferences import (
     PreferenceExtractionNodes,
     load_preferences,
@@ -55,6 +53,11 @@ def build_customer_service_graph(
         sql_tools_factory=rental_sql_tools_factory,
         name=f"{name}_rental_booking",
     )
+    order_history_subgraph = build_order_history_graph(
+        model_factory=model_factory,
+        booking_db_factory=booking_db_factory or PostgresBookingDB,
+        name=f"{name}_order_history",
+    )
 
     builder = StateGraph(CustomerServiceState)
     builder.add_node("load_preferences", load_preferences)
@@ -63,8 +66,7 @@ def build_customer_service_graph(
     builder.add_node("general_qa", general_qa_subgraph)
     builder.add_node("recommend_rental", rental_recommendation_subgraph)
     builder.add_node("reserve_rental", rental_booking_subgraph)
-    # 历史订单仍保留路由位置，后续用真实子图替换空节点。
-    builder.add_node("order_history_placeholder", empty_business_placeholder)
+    builder.add_node("order_history", order_history_subgraph)
     builder.add_node(
         "extract_preference_updates",
         preference_nodes.extract_preference_updates,
@@ -81,7 +83,7 @@ def build_customer_service_graph(
             "general_qa": "general_qa",
             "recommend_rental": "recommend_rental",
             "reserve_rental": "reserve_rental",
-            "order_history": "order_history_placeholder",
+            "order_history": "order_history",
         },
     )
 
@@ -96,7 +98,7 @@ def build_customer_service_graph(
         "extract_preference_updates",
     )
     builder.add_edge(
-        "order_history_placeholder",
+        "order_history",
         "extract_preference_updates",
     )
     builder.add_edge("extract_preference_updates", "save_preferences")

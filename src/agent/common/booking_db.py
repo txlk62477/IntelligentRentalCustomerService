@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 from unicodedata import normalize as unicode_normalize
 from uuid import uuid4
 
@@ -48,8 +48,23 @@ class BookingCreateResult:
     candidates: tuple[HouseCandidate, ...] = field(default_factory=tuple)
 
 
+@dataclass(frozen=True, slots=True)
+class OrderRecord:
+    """历史订单的一条查询结果。"""
+
+    order_no: str
+    house_id: int
+    house_title: str
+    phone: str
+    check_in_date: str
+    check_out_date: str
+    status: str
+    price: float | None = None
+    created_at: str = ""
+
+
 class BookingDB(Protocol):
-    """预订子图依赖的最小写接口，便于测试注入假实现。"""
+    """预订与历史订单子图依赖的最小数据接口，便于测试注入假实现。"""
 
     def create_booking(
         self,
@@ -62,12 +77,28 @@ class BookingDB(Protocol):
     ) -> BookingCreateResult:
         """创建一条订单；房源不存在、日期重叠或多候选时返回失败结果。"""
 
+    def list_recent_orders(
+        self,
+        *,
+        user_id: str,
+        limit: int,
+    ) -> list[OrderRecord]:
+        """按创建时间倒序返回指定用户最近的订单，最多 limit 条。"""
+
 
 def normalize_house_title(value: str) -> str:
     """规范化房源名称：统一全角/半角并去掉所有空白。"""
 
     normalized = unicode_normalize("NFKC", value)
     return "".join(ch for ch in normalized if not ch.isspace())
+
+
+def format_price(price: Any) -> str:
+    """把订单/房源价格格式化为展示文本，缺省时用占位符。"""
+
+    if isinstance(price, (int, float)):
+        return f"{price:g}"
+    return str(price or "—")
 
 
 def _escape_like(value: str) -> str:
@@ -209,6 +240,52 @@ class PostgresBookingDB:
                 success=False,
                 error=f"创建订单失败：{type(error).__name__}",
             )
+
+    def list_recent_orders(
+        self,
+        *,
+        user_id: str,
+        limit: int,
+    ) -> list[OrderRecord]:
+        """按创建时间倒序返回指定用户最近的订单，最多 limit 条。
+
+        user_id 走参数化绑定，只读查询；订单表尚未创建时视为无订单。
+        """
+
+        try:
+            with psycopg.connect(
+                self._postgres_uri, row_factory=dict_row
+            ) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT order_no, house_id, house_title, phone,
+                           check_in_date, check_out_date, status, price,
+                           created_at
+                    FROM booking_order
+                    WHERE user_id = %(user_id)s
+                    ORDER BY created_at DESC
+                    LIMIT %(limit)s
+                    """,
+                    {"user_id": user_id, "limit": limit},
+                ).fetchall()
+        except psycopg.errors.UndefinedTable:
+            return []
+        return [
+            OrderRecord(
+                order_no=row["order_no"],
+                house_id=row["house_id"],
+                house_title=row["house_title"],
+                phone=row["phone"],
+                check_in_date=str(row["check_in_date"]),
+                check_out_date=str(row["check_out_date"]),
+                status=row["status"],
+                price=float(row["price"]) if row["price"] is not None else None,
+                created_at=row["created_at"].isoformat()
+                if row["created_at"] is not None
+                else "",
+            )
+            for row in rows
+        ]
 
     @staticmethod
     def _find_houses(

@@ -12,7 +12,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
-from agent.common.booking_db import BookingDB, HouseCandidate
+from agent.common.booking_db import BookingDB, HouseCandidate, format_price
 from agent.common.llm import build_chat_model
 
 
@@ -114,13 +114,21 @@ class RentalBookingNodes:
         return {"booking_status": "validating", "booking_error": ""}
 
     def create_order(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        """在写适配器的事务内创建订单，并把结果写回状态。"""
+        """在写适配器的事务内创建订单，并把结果写回状态。
+
+        用户身份由主图解析后继承自 state.user_id。
+        """
 
         phone = (state.get("phone") or "").strip()
         check_in = (state.get("check_in_date") or "").strip()
         check_out = (state.get("check_out_date") or "").strip()
-        user_id = (state.get("user_id") or "").strip()
         house_title = (state.get("house_title") or "").strip()
+        user_id = (state.get("user_id") or "").strip()
+        if not user_id:
+            return {
+                "booking_status": "failed",
+                "booking_error": "缺少用户身份（user_id），无法创建订单",
+            }
 
         result = self._booking_db_factory().create_booking(
             house_title=house_title,
@@ -167,19 +175,24 @@ class RentalBookingNodes:
             "booking_error": "",
         }
 
+    @staticmethod
+    def _format_candidate_lines(
+        candidates: tuple[HouseCandidate, ...],
+    ) -> str:
+        """把候选房源格式化为“序号. 标题（价格元/月）”列表。"""
+
+        return "\n".join(
+            f"{index}. {candidate.title}（{format_price(candidate.price)}元/月）"
+            for index, candidate in enumerate(candidates, start=1)
+        )
+
     def _confirm_house_selection(
         self,
         candidates: tuple[HouseCandidate, ...],
     ) -> str | None:
         """命中多套候选时中断询问用户，返回选中的完整房源名称。"""
 
-        lines = "\n".join(
-            f"{index}. {candidate.title}"
-            f"（{candidate.price:g}元/月）"
-            if isinstance(candidate.price, (int, float))
-            else f"{index}. {candidate.title}"
-            for index, candidate in enumerate(candidates, start=1)
-        )
+        lines = self._format_candidate_lines(candidates)
         answer = interrupt(
             {
                 "type": "confirm_house_selection",
@@ -236,12 +249,7 @@ class RentalBookingNodes:
     ) -> list[SystemMessage | HumanMessage]:
         """构造识别消息：系统提示（含候选列表）+ 用户最新回复。"""
 
-        lines = "\n".join(
-            f"{index}. {candidate.title}（{candidate.price:g}元/月）"
-            if isinstance(candidate.price, (int, float))
-            else f"{index}. {candidate.title}"
-            for index, candidate in enumerate(candidates, start=1)
-        )
+        lines = self._format_candidate_lines(candidates)
         prompt = (
             "你是房源选择识别器。用户在预订流程中被要求从候选房源中选择一套，"
             "下面给出候选列表和用户回复，请识别用户选择的是第几套。\n\n"
@@ -276,10 +284,7 @@ class RentalBookingNodes:
 
         if state.get("booking_status") == "success":
             info = state.get("order_info") or {}
-            price = info.get("price")
-            price_text = (
-                f"{price:g}" if isinstance(price, (int, float)) else str(price or "—")
-            )
+            price_text = format_price(info.get("price"))
             content = (
                 "预订成功！订单号："
                 f"{info.get('order_no', '')}，房源：{info.get('house_title', '')}，"

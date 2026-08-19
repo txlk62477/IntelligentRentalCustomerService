@@ -239,7 +239,9 @@ class RentalBookingGraphTests(unittest.TestCase):
         booking_db = FakeBookingDB([])
         graph = self._graph(FakeBookingModel([{}]), tools, booking_db)
 
-        result = graph.invoke(_booking_input(phone="12345"))
+        result = graph.invoke(
+            _booking_input(phone="12345")
+        )
 
         self.assertEqual(result["booking_status"], "failed")
         self.assertIn("手机号格式不正确", result["messages"][-1].content)
@@ -270,7 +272,9 @@ class RentalBookingGraphTests(unittest.TestCase):
             FakeBookingDB([]),
         )
 
-        result = graph.invoke(_booking_input(check_in_date="2026/09/01"))
+        result = graph.invoke(
+            _booking_input(check_in_date="2026/09/01")
+        )
 
         self.assertEqual(result["booking_status"], "failed")
         self.assertIn("日期格式不正确", result["messages"][-1].content)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import unittest
+from datetime import date, datetime
 from unittest.mock import patch
 
 import psycopg
@@ -238,6 +239,58 @@ class PostgresBookingDBTests(unittest.TestCase):
 
         self.assertFalse(result.success)
         self.assertIn("已被预订", result.error)
+
+    def test_list_recent_orders_queries_by_user_and_limit(self) -> None:
+        conn = FakeConnection(
+            [
+                [
+                    {
+                        "order_no": "11111111-2222-3333-4444-555555555555",
+                        "house_id": 11000010001,
+                        "house_title": "合肥北城一号院",
+                        "phone": "13800138000",
+                        "check_in_date": date(2026, 9, 1),
+                        "check_out_date": date(2026, 9, 5),
+                        "status": "confirmed",
+                        "price": 2200,
+                        "created_at": datetime(2026, 8, 19, 10, 0, 0),
+                    }
+                ]
+            ]
+        )
+        db = self._db(conn)
+
+        orders = db.list_recent_orders(user_id="lk", limit=3)
+
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0].order_no, "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(orders[0].house_title, "合肥北城一号院")
+        self.assertEqual(orders[0].check_in_date, "2026-09-01")
+        self.assertEqual(orders[0].check_out_date, "2026-09-05")
+        self.assertEqual(orders[0].status, "confirmed")
+        self.assertEqual(orders[0].price, 2200.0)
+        self.assertEqual(orders[0].created_at, "2026-08-19T10:00:00")
+
+        sql, params = conn.executed[0]
+        self.assertIn("FROM booking_order", sql)
+        self.assertIn("WHERE user_id = %(user_id)s", sql)
+        self.assertIn("ORDER BY created_at DESC", sql)
+        self.assertIn("LIMIT %(limit)s", sql)
+        self.assertEqual(params["user_id"], "lk")
+        self.assertEqual(params["limit"], 3)
+
+    def test_list_recent_orders_returns_empty_when_table_missing(self) -> None:
+        class MissingTableConnection(FakeConnection):
+            def execute(self, sql: str, params: dict | None = None) -> FakeCursor:
+                self.executed.append((sql, params))
+                raise psycopg.errors.UndefinedTable("relation does not exist")
+
+        conn = MissingTableConnection([])
+        db = self._db(conn)
+
+        orders = db.list_recent_orders(user_id="lk", limit=1)
+
+        self.assertEqual(orders, [])
 
     def test_missing_postgres_uri_raises(self) -> None:
         with patch.dict(os.environ, {"POSTGRES_URI": ""}):
