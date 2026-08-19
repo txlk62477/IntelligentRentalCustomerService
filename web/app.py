@@ -111,10 +111,10 @@ def _handle_stream_event(raw: str) -> None:
 def _stream_run(url: str, payload: dict, timeout: int = RUN_TIMEOUT) -> None:
     """用 updates 模式的流式接口运行主图，并在终端逐节点打印日志。
 
-    SSE 事件（stream_mode=["updates", "interrupt", "metadata"]）：
-      - metadata : run 开始/结束
-      - updates  : 每个节点执行完的输出，键是节点名（子图节点带前缀）
-      - interrupt: 中断数据（类型/提示文字/缺哪些字段）
+    SSE 事件（stream_mode=["updates"]）：
+      - updates  : 每个节点执行完的输出，键是节点名（子图节点带前缀）；
+                   节点中断时以 __interrupt__ 键携带中断数据
+      - 其余元信息（run 状态等）通过后续 GET 线程状态接口获取
     """
     req = urllib.request.Request(
         url,
@@ -164,14 +164,19 @@ def chat(message: str, thread_id: str | None) -> dict:
     else:
         user_input = {"messages": [{"role": "human", "content": message}]}
 
-    # 3) 运行主图：updates 模式流式接口，终端逐节点打印日志
+    # 3) 运行主图：updates 模式流式接口，终端逐节点打印日志。
+    #    注意：Agent Server 的 stream_mode 只接受 values/messages/updates/
+    #    events/debug/tasks/checkpoints/custom/messages-tuple，没有
+    #    "interrupt" 和 "metadata"（传了会 422）；中断数据会以
+    #    __interrupt__ 键出现在 updates 事件里，且 GET 线程状态时也能读到。
+    #    configurable 必须嵌套在 config 下，顶层会被静默忽略。
     _stream_run(
         f"{LANGGRAPH_URL}/threads/{thread_id}/runs/stream",
         {
             "assistant_id": ASSISTANT_ID,
             "input": user_input,
-            "configurable": {"user_id": USER_ID},
-            "stream_mode": ["updates", "interrupt", "metadata"],
+            "config": {"configurable": {"user_id": USER_ID}},
+            "stream_mode": ["updates"],
         },
     )
 
