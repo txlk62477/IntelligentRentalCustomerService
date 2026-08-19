@@ -1,0 +1,361 @@
+"""智能客服主图的离线测试。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import Mock
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.runtime import Runtime
+from langgraph.store.memory import InMemoryStore
+
+from agent.common.preferences import PREFERENCE_STORE_KEY, preference_namespace
+from agent.customer_service import (
+    _route_customer_intent,
+    build_customer_service_graph,
+    customer_service_graph,
+)
+from agent.node.customer_service import (
+    CustomerIntentDecision,
+    CustomerServiceNodes,
+    empty_business_placeholder,
+)
+from agent.node.database_query import SQLQueryPlan
+from agent.node.preferences import PreferenceExtractionDecision, load_preferences
+from agent.state.information_collection import RecommendInformation
+
+
+class FakeStructuredIntentModel:
+    def __init__(self, decision: CustomerIntentDecision) -> None:
+        self.decision = decision
+        self.messages = None
+        self.method = None
+
+    def with_structured_output(self, schema, *, method=None):
+        if schema is not CustomerIntentDecision:
+            raise AssertionError(f"未处理的结构化类型：{schema}")
+        self.method = method
+        return self
+
+    def invoke(self, messages):
+        self.messages = messages
+        return self.decision
+
+
+class FakeStructuredPreferenceModel:
+    def __init__(self, decision: PreferenceExtractionDecision) -> None:
+        self.decision = decision
+
+    def with_structured_output(self, schema, *, method=None):
+        if schema is not PreferenceExtractionDecision:
+            raise AssertionError(f"未处理的结构化类型：{schema}")
+        return self
+
+    def invoke(self, messages):
+        return self.decision
+
+
+class FakeCustomerFlowModel:
+    def with_structured_output(self, schema, *, method=None):
+        class StructuredInvoker:
+            def invoke(self, _messages):
+                if schema is CustomerIntentDecision:
+                    return CustomerIntentDecision(
+                        intent="recommend_rental",
+                        reason="用户要求推荐房源",
+                    )
+                if schema is RecommendInformation:
+                    return RecommendInformation(
+                        city="合肥",
+                        budget_min=1500,
+                        budget_max=3000,
+                    )
+                if schema is SQLQueryPlan:
+                    return SQLQueryPlan.model_validate(
+                        {
+                            "select_columns": ["title", "price", "city_name"],
+                            "filter_groups": [
+                                {
+                                    "conditions": [
+                                        {
+                                            "column": "city_name",
+                                            "operator": "eq",
+                                            "value": "合肥",
+                                        }
+                                    ]
+                                }
+                            ],
+                        }
+                    )
+                raise AssertionError(f"未处理的结构化类型：{schema}")
+
+        return StructuredInvoker()
+
+    def invoke(self, _messages):
+        return AIMessage(content="数据库房源推荐答案")
+
+
+class FakeCustomerSQLTools:
+    def inspect_schema(self, table_name: str) -> str:
+        return f"可用表：{table_name}"
+
+    def check_query(self, query: str) -> str:
+        return query
+
+    def execute_query(self, query: str) -> str:
+        return "[('测试房源', 2000, '合肥')]"
+
+
+class CustomerServiceNodeTests(unittest.TestCase):
+    def test_routing_context_keeps_latest_five_human_ai_messages(self) -> None:
+        nodes = CustomerServiceNodes()
+        conversation = [
+            HumanMessage(content=f"用户消息{index}")
+            if index % 2
+            else AIMessage(content=f"助手消息{index}")
+            for index in range(1, 8)
+        ]
+        messages = [SystemMessage(content="系统消息"), *conversation]
+
+        result = nodes.prepare_routing_context({"messages": messages})
+
+        self.assertEqual(result["routing_messages"], conversation[-5:])
+        self.assertEqual(messages[0].content, "系统消息")
+
+    def test_identifies_recommendation_from_recent_context(self) -> None:
+        model = FakeStructuredIntentModel(
+            CustomerIntentDecision(
+                intent="recommend_rental",
+                reason="用户要求推荐房源",
+            )
+        )
+        nodes = CustomerServiceNodes(model_factory=lambda: model)
+
+        result = nodes.identify_intent(
+            {
+                "messages": [HumanMessage(content="帮我推荐上海的两居室")],
+                "routing_messages": [
+                    HumanMessage(content="帮我推荐上海的两居室")
+                ],
+            }
+        )
+
+        self.assertEqual(result["customer_intent"], "recommend_rental")
+        self.assertEqual(result["intent_error"], "")
+        self.assertEqual(model.method, "function_calling")
+        self.assertIn("帮我推荐上海的两居室", model.messages[-1].content)
+
+    def test_intent_model_failure_falls_back_to_general_qa(self) -> None:
+        nodes = CustomerServiceNodes(
+            model_factory=lambda: (_ for _ in ()).throw(RuntimeError("不可用"))
+        )
+
+        result = nodes.identify_intent(
+            {"messages": [HumanMessage(content="你好")]}
+        )
+
+        self.assertEqual(result["customer_intent"], "general_qa")
+        self.assertIn("RuntimeError", result["intent_error"])
+
+    def test_empty_business_placeholder_does_not_modify_state(self) -> None:
+        self.assertEqual(empty_business_placeholder({"messages": []}), {})
+
+
+class PreferenceLoadingTests(unittest.TestCase):
+    def test_loads_preferences_for_configured_user(self) -> None:
+        store = InMemoryStore()
+        store.put(
+            preference_namespace("lk"),
+            PREFERENCE_STORE_KEY,
+            {"user_id": "lk", "city": "上海"},
+            index=False,
+        )
+        result = load_preferences(
+            {},
+            {"configurable": {"user_id": "lk"}},
+            Runtime(store=store),
+        )
+
+        self.assertEqual(result["user_preferences"]["city"], "上海")
+        self.assertEqual(result["preference_load_error"], "")
+
+    def test_store_failure_does_not_block_main_graph(self) -> None:
+        store = Mock()
+        store.get.side_effect = RuntimeError("Store不可用")
+        result = load_preferences(
+            {"user_id": "lk"},
+            {"configurable": {}},
+            Runtime(store=store),
+        )
+
+        self.assertEqual(result["user_preferences"], {})
+        self.assertIn("Store不可用", result["preference_load_error"])
+
+
+class CustomerServiceGraphTests(unittest.TestCase):
+    def test_graph_contains_main_pipeline_and_placeholders(self) -> None:
+        node_names = set(customer_service_graph.get_graph().nodes)
+        self.assertTrue(
+            {
+                "load_preferences",
+                "prepare_routing_context",
+                "identify_intent",
+                "general_qa",
+                "recommend_rental",
+                "reserve_rental_placeholder",
+                "order_history_placeholder",
+                "extract_preference_updates",
+                "save_preferences",
+            }
+            <= node_names
+        )
+
+    def test_routes_each_supported_intent(self) -> None:
+        for intent in (
+            "general_qa",
+            "recommend_rental",
+            "reserve_rental",
+            "order_history",
+        ):
+            with self.subTest(intent=intent):
+                self.assertEqual(
+                    _route_customer_intent({"customer_intent": intent}),
+                    intent,
+                )
+        self.assertEqual(_route_customer_intent({}), "general_qa")
+
+    def test_placeholder_branch_reaches_shared_preference_save(self) -> None:
+        model = FakeStructuredIntentModel(
+            CustomerIntentDecision(
+                intent="reserve_rental",
+                reason="用户要求预订房源",
+            )
+        )
+        store = InMemoryStore()
+        store.put(
+            preference_namespace("lk"),
+            PREFERENCE_STORE_KEY,
+            {"user_id": "lk", "city": "上海"},
+            index=False,
+        )
+        graph = build_customer_service_graph(
+            model_factory=lambda: model,
+            preference_model_factory=lambda: FakeStructuredPreferenceModel(
+                PreferenceExtractionDecision(
+                    rental_related=False,
+                    reason="本轮没有明确租房条件",
+                )
+            ),
+            store=store,
+            name="test_customer_service",
+        )
+        result = graph.invoke(
+            {
+                "messages": [HumanMessage(content="帮我预订一套房")],
+                "user_id": "lk",
+            }
+        )
+
+        self.assertEqual(result["customer_intent"], "reserve_rental")
+        self.assertEqual(result["user_preferences"]["city"], "上海")
+        self.assertFalse(result["preferences_saved"])
+
+    def test_placeholder_branch_extracts_and_saves_current_turn_preferences(
+        self,
+    ) -> None:
+        intent_model = FakeStructuredIntentModel(
+            CustomerIntentDecision(
+                intent="reserve_rental",
+                reason="用户要求预订房源",
+            )
+        )
+        preference_model = FakeStructuredPreferenceModel(
+            PreferenceExtractionDecision(
+                rental_related=True,
+                city="合肥",
+                districts_to_add=["北城"],
+                reason="用户明确提出本人租房地点",
+            )
+        )
+        store = InMemoryStore()
+        graph = build_customer_service_graph(
+            model_factory=lambda: intent_model,
+            preference_model_factory=lambda: preference_model,
+            store=store,
+            name="test_customer_service_preference_extraction",
+        )
+        result = graph.invoke(
+            {
+                "messages": [
+                    HumanMessage(content="我想预订一个合肥北城的房子")
+                ],
+                "user_id": "lk",
+            }
+        )
+        item = store.get(preference_namespace("lk"), PREFERENCE_STORE_KEY)
+        self.assertEqual(item.value["city"], "合肥")
+        self.assertEqual(item.value["districts"], ["北城"])
+        self.assertTrue(result["preferences_saved"])
+        self.assertEqual(result["user_preferences"]["city"], "合肥")
+        self.assertEqual(result["preference_extraction_error"], "")
+
+    def test_recommendation_subgraph_returns_answer_then_saves_preferences(
+        self,
+    ) -> None:
+        preference_model = FakeStructuredPreferenceModel(
+            PreferenceExtractionDecision(
+                rental_related=True,
+                city="合肥",
+                budget_min=1500,
+                budget_max=3000,
+                reason="用户明确表达租房条件",
+            )
+        )
+        store = InMemoryStore()
+        graph = build_customer_service_graph(
+            model_factory=FakeCustomerFlowModel,
+            preference_model_factory=lambda: preference_model,
+            rental_sql_tools_factory=lambda _model: FakeCustomerSQLTools(),
+            store=store,
+            name="test_full_recommendation_flow",
+        )
+
+        result = graph.invoke(
+            {
+                "messages": [
+                    HumanMessage(content="推荐合肥1500到3000元的房子")
+                ],
+                "user_id": "lk",
+            }
+        )
+
+        self.assertEqual(result["customer_intent"], "recommend_rental")
+        self.assertEqual(result["messages"][-1].content, "数据库房源推荐答案")
+        self.assertTrue(result["preferences_saved"])
+        item = store.get(preference_namespace("lk"), PREFERENCE_STORE_KEY)
+        self.assertEqual(item.value["city"], "合肥")
+        self.assertEqual(item.value["budget_min"], 1500)
+        self.assertEqual(item.value["budget_max"], 3000)
+
+    def test_langgraph_config_registers_main_graph_and_postgres(self) -> None:
+        config_path = Path(__file__).parents[2] / "langgraph.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            config["graphs"]["customer_service"],
+            "./src/agent/customer_service.py:customer_service_graph",
+        )
+        self.assertEqual(
+            config["checkpointer"]["path"],
+            "./src/agent/checkpointer.py:generate_checkpointer",
+        )
+        self.assertEqual(
+            config["graphs"]["rental_recommendation"],
+            "./src/agent/rental_recommendation.py:rental_recommendation_graph",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
