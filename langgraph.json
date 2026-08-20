@@ -2,14 +2,14 @@
   "$schema": "https://langgra.ph/schema.json",
   "dependencies": ["."],
   "graphs": {
-    "customer_service": "./src/agent/customer_service.py:customer_service_graph",
-    "database_query": "./src/agent/database_query.py:database_query_graph",
-    "information_collection": "./src/agent/information_collection.py:information_collection_graph",
-    "rental_recommendation": "./src/agent/rental_recommendation.py:rental_recommendation_graph",
-    "rental_booking": "./src/agent/rental_booking.py:rental_booking_graph",
-    "order_history": "./src/agent/order_history.py:order_history_graph",
-    "general_qa": "./src/agent/general_qa.py:general_qa_graph",
-    "web_search": "./src/agent/web_search.py:web_search_graph"
+    "customer_service": "./src/agent/graph/customer_service.py:customer_service_graph",
+    "database_query": "./src/agent/graph/database_query.py:database_query_graph",
+    "information_collection": "./src/agent/graph/information_collection.py:information_collection_graph",
+    "rental_recommendation": "./src/agent/graph/rental_recommendation.py:rental_recommendation_graph",
+    "rental_booking": "./src/agent/graph/rental_booking.py:rental_booking_graph",
+    "order_history": "./src/agent/graph/order_history.py:order_history_graph",
+    "general_qa": "./src/agent/graph/general_qa.py:general_qa_graph",
+    "web_search": "./src/agent/graph/web_search.py:web_search_graph"
   },
   "env": ".env",
   "checkpointer": {

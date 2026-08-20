@@ -286,7 +286,10 @@
   const chatMessages = $('chatMessages');
   const chatInput = $('chatInput');
   const sendBtn = $('sendBtn');
-  let threadId = localStorage.getItem('cw_thread') || null; // 线程 ID，后端按它恢复对话历史
+  // 清理旧版本保存的线程 ID。当前线程只在本页面生命周期内保存，
+  // 刷新页面后固定开启新对话；服务端历史仍可通过历史按钮查看。
+  localStorage.removeItem('cw_thread');
+  let threadId = null;
   let busy = false;
 
   /* ---------- 消息渲染 ---------- */
@@ -331,7 +334,6 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
       threadId = data.thread_id;
-      localStorage.setItem('cw_thread', threadId);
       let replyText = data.reply;
       if (!replyText) {
         // 双保险：正常情况下后端已保证回复非空，这里兜底避免空气泡
@@ -358,7 +360,6 @@
 
   /* ---------- 新会话：清掉线程 ID，后端下次会创建全新线程 ---------- */
   $('btnNewChat').addEventListener('click', function () {
-    localStorage.removeItem('cw_thread');
     threadId = null;
     chatMessages.innerHTML = '';
     addMessage('ai', renderMarkdown(WELCOME), true);
@@ -371,7 +372,6 @@
   async function openSession(tid) {
     $('sessionPanel').classList.remove('open');
     threadId = tid;
-    localStorage.setItem('cw_thread', tid);
     chatMessages.innerHTML = '';
     addMessage('ai', '正在加载会话…', false);
     try {

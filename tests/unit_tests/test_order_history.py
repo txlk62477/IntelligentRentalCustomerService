@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 
 from agent.common.booking_db import OrderRecord
 from agent.node.order_history import OrderHistoryNodes, OrderLimit
-from agent.order_history import build_order_history_graph
+from agent.graph.order_history import build_order_history_graph
 
 
 class FakeOrderHistoryModel:

@@ -14,7 +14,7 @@ from langgraph.types import Command
 from agent.common.booking_db import BookingCreateResult, HouseCandidate
 from agent.node.database_query import SQLQueryPlan
 from agent.node.rental_booking import HouseSelection, RentalBookingNodes
-from agent.rental_booking import (
+from agent.graph.rental_booking import (
     BookingInformation,
     build_rental_booking_graph,
 )

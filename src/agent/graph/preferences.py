@@ -1,4 +1,4 @@
-"""可单独调试、也可嵌入主图的用户偏好保存图。"""
+"""可单独调试、也可嵌入主图的用户偏好保存图编排。"""
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.store.base import BaseStore

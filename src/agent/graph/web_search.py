@@ -1,4 +1,4 @@
-"""可复用的联网搜索图和动态单网页处理子图。"""
+"""可复用的联网搜索图和动态单网页处理子图编排。"""
 
 from typing import Literal
 
@@ -41,21 +41,11 @@ def build_webpage_processing_graph(
     return builder.compile(name=name)
 
 
-def dispatch_webpages(state: WebSearchState) -> dict:
-    """显示动态分发阶段；网页参数由随后的条件边分别发送。"""
+def _route_after_search(state: WebSearchState) -> list[Send] | Literal[END]:
+    """AnySearch 失败或无结果时结束；否则为每条结果并行启动一个网页处理子图。"""
 
-    return {}
-
-
-def _route_after_search(state: WebSearchState) -> Literal["dispatch", "end"]:
-    """AnySearch 失败或无结果时结束，让调用方负责降级。"""
-
-    return "end" if state.get("search_error") else "dispatch"
-
-
-def _send_webpages(state: WebSearchState) -> list[Send]:
-    """为每条搜索结果动态启动一个相互独立的网页处理子图。"""
-
+    if state.get("search_error"):
+        return END
     return [
         Send(
             "process_webpage",
@@ -89,22 +79,16 @@ def build_web_search_graph(
     )
     builder = StateGraph(WebSearchState)
     builder.add_node("anysearch_search", search_web)
-    builder.add_node("dispatch_webpages", dispatch_webpages)
     builder.add_node("process_webpage", webpage_subgraph)
     builder.add_node("finalize_webpages", finalize_webpages)
     builder.add_node("generate_answer", generate_answer)
 
     builder.add_edge(START, "anysearch_search")
+    # Send会并行运行同一个子图；每个子图内部截图一完成就进入视觉分析节点。
     builder.add_conditional_edges(
         "anysearch_search",
         _route_after_search,
-        {"dispatch": "dispatch_webpages", "end": END},
-    )
-    # Send会并行运行同一个子图；每个子图内部截图一完成就进入视觉分析节点。
-    builder.add_conditional_edges(
-        "dispatch_webpages",
-        _send_webpages,
-        ["process_webpage"],
+        ["process_webpage", END],
     )
     builder.add_edge("process_webpage", "finalize_webpages")
     builder.add_conditional_edges(

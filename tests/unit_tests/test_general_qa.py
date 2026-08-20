@@ -8,7 +8,7 @@ import unittest
 
 from langchain_core.messages import AIMessage, HumanMessage
 
-from agent.general_qa import (
+from agent.graph.general_qa import (
     _route_after_decision,
     _route_after_web_search,
     general_qa_graph,
@@ -197,7 +197,7 @@ class GeneralQAGraphTests(unittest.TestCase):
         config = json.loads(config_path.read_text(encoding="utf-8"))
         self.assertEqual(
             config["graphs"]["general_qa"],
-            "./src/agent/general_qa.py:general_qa_graph",
+            "./src/agent/graph/general_qa.py:general_qa_graph",
         )
 
 

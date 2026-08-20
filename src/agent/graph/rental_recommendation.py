@@ -8,8 +8,8 @@ from langgraph.store.base import BaseStore
 
 from agent.common.database import SQLTools
 from agent.common.llm import build_chat_model
-from agent.database_query import build_database_query_graph
-from agent.information_collection import (
+from agent.graph.database_query import build_database_query_graph
+from agent.graph.information_collection import (
     RECOMMEND_COLLECTION,
     build_information_collection_graph,
 )

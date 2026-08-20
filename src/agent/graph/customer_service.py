@@ -9,10 +9,10 @@ from langgraph.store.base import BaseStore
 from agent.common.booking_db import BookingDB, PostgresBookingDB
 from agent.common.database import SQLTools
 from agent.common.llm import build_chat_model
-from agent.general_qa import build_general_qa_graph
-from agent.order_history import build_order_history_graph
-from agent.rental_booking import build_rental_booking_graph
-from agent.rental_recommendation import build_rental_recommendation_graph
+from agent.graph.general_qa import build_general_qa_graph
+from agent.graph.order_history import build_order_history_graph
+from agent.graph.rental_booking import build_rental_booking_graph
+from agent.graph.rental_recommendation import build_rental_recommendation_graph
 from agent.node.customer_service import CustomerServiceNodes
 from agent.node.preferences import (
     PreferenceExtractionNodes,

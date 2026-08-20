@@ -10,8 +10,8 @@ from agent.common.booking_db import BookingDB, PostgresBookingDB
 from agent.common.collection import CollectionSpec
 from agent.common.database import SQLTools
 from agent.common.llm import build_chat_model
-from agent.database_query import build_database_query_graph
-from agent.information_collection import build_information_collection_graph
+from agent.graph.database_query import build_database_query_graph
+from agent.graph.information_collection import build_information_collection_graph
 from agent.node.rental_booking import RentalBookingNodes
 from agent.state.rental_booking import BookingState
 

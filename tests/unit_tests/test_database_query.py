@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import unittest
 
-from agent.database_query import build_database_query_graph
+from agent.graph.database_query import build_database_query_graph
 from agent.node.database_query import (
     SQLQueryPlan,
     compile_select_query,
@@ -210,7 +210,7 @@ class DatabaseQueryGraphTests(unittest.TestCase):
 
         self.assertEqual(
             config["graphs"]["database_query"],
-            "./src/agent/database_query.py:database_query_graph",
+            "./src/agent/graph/database_query.py:database_query_graph",
         )
 
 

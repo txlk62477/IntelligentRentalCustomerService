@@ -6,10 +6,10 @@ from typing import Any, Literal
 from langgraph.graph import END, START, StateGraph
 
 from agent.common.llm import build_chat_model
-from agent.context_management import build_context_management_graph
+from agent.graph.context_management import build_context_management_graph
 from agent.node.general_qa import GeneralQANodes
 from agent.state.general_qa import GeneralQAState
-from agent.web_search import build_web_search_graph
+from agent.graph.web_search import build_web_search_graph
 
 
 def build_general_qa_graph(

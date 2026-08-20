@@ -13,7 +13,7 @@ from langgraph.store.memory import InMemoryStore
 
 from agent.common.booking_db import BookingCreateResult, OrderRecord
 from agent.common.preferences import PREFERENCE_STORE_KEY, preference_namespace
-from agent.customer_service import (
+from agent.graph.customer_service import (
     _route_customer_intent,
     build_customer_service_graph,
     customer_service_graph,
@@ -26,7 +26,7 @@ from agent.node.customer_service import (
 from agent.node.database_query import SQLQueryPlan
 from agent.node.order_history import OrderLimit
 from agent.node.preferences import PreferenceExtractionDecision, load_preferences
-from agent.rental_booking import BookingInformation
+from agent.graph.rental_booking import BookingInformation
 from agent.state.information_collection import RecommendInformation
 
 
@@ -480,7 +480,7 @@ class CustomerServiceGraphTests(unittest.TestCase):
 
         self.assertEqual(
             config["graphs"]["customer_service"],
-            "./src/agent/customer_service.py:customer_service_graph",
+            "./src/agent/graph/customer_service.py:customer_service_graph",
         )
         self.assertEqual(
             config["checkpointer"]["path"],
@@ -488,15 +488,15 @@ class CustomerServiceGraphTests(unittest.TestCase):
         )
         self.assertEqual(
             config["graphs"]["rental_recommendation"],
-            "./src/agent/rental_recommendation.py:rental_recommendation_graph",
+            "./src/agent/graph/rental_recommendation.py:rental_recommendation_graph",
         )
         self.assertEqual(
             config["graphs"]["rental_booking"],
-            "./src/agent/rental_booking.py:rental_booking_graph",
+            "./src/agent/graph/rental_booking.py:rental_booking_graph",
         )
         self.assertEqual(
             config["graphs"]["order_history"],
-            "./src/agent/order_history.py:order_history_graph",
+            "./src/agent/graph/order_history.py:order_history_graph",
         )
 
 

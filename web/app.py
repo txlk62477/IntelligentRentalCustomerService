@@ -89,23 +89,37 @@ def _summarize(obj: object, limit: int = 300) -> str:
     return text
 
 
-def _handle_stream_event(raw: str) -> None:
-    """解析一个 SSE data 事件并按类型打印。"""
+def _handle_stream_event(event_name: str, raw: str) -> None:
+    """解析一个 SSE 事件，并打印主图或子图的当前节点。"""
+
     try:
-        event = json.loads(raw)
+        data = json.loads(raw)
     except json.JSONDecodeError:
         return
-    if "metadata" in event:
-        meta = event.get("metadata") or {}
-        _log(f"[图] 运行: {str(meta.get('run_id', ''))[:8]} status={meta.get('status', '')}")
-    elif "updates" in event:
-        for node, output in (event.get("updates") or {}).items():
-            _log(f"[图] ──▶ {node}")
+
+    # 开启 stream_subgraphs 后，event 名称形如
+    # updates|recommend_rental:任务ID|database_query:任务ID。
+    parts = event_name.split("|") if event_name else ["message"]
+    event_type = parts[0]
+    namespace = [part.split(":", 1)[0] for part in parts[1:] if part]
+
+    if event_type == "metadata" and isinstance(data, dict):
+        _log(f"[图] 运行: {str(data.get('run_id', ''))[:8]}")
+    elif event_type == "updates" and isinstance(data, dict):
+        for node, output in data.items():
+            if node == "__interrupt__":
+                for item in output or []:
+                    value = item.get("value") if isinstance(item, dict) else item
+                    # 中断内容需要完整展示，不能使用 300 字摘要。
+                    detail = json.dumps(value, ensure_ascii=False, default=str)
+                    _log(f"[图]   ◀── 中断: {detail}")
+                continue
+
+            node_path = " / ".join([*namespace, node])
+            _log(f"[图] ──▶ {node_path}")
             _log(f"[图]     输出: {_summarize(output)}")
-    elif "interrupt" in event:
-        for item in event.get("interrupt") or []:
-            value = item.get("value") if isinstance(item, dict) else item
-            _log(f"[图]   ◀── 中断: {_summarize(value)}")
+    elif event_type == "error":
+        _log(f"[图] 执行错误: {_summarize(data)}")
 
 
 def _stream_run(url: str, payload: dict, timeout: int = RUN_TIMEOUT) -> None:
@@ -122,16 +136,27 @@ def _stream_run(url: str, payload: dict, timeout: int = RUN_TIMEOUT) -> None:
         headers={"Content-Type": "application/json"},
     )
     _log("[客服] 开始运行主图 …")
+    event_name = "message"
     data_lines: list[str] = []
+
+    def dispatch_event() -> None:
+        nonlocal event_name, data_lines
+        if data_lines:
+            _handle_stream_event(event_name, "\n".join(data_lines))
+        event_name = "message"
+        data_lines = []
+
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            if line.startswith("data:"):
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
                 data_lines.append(line[5:].strip())
-            elif not line and data_lines:
-                raw = "\n".join(data_lines)
-                data_lines = []
-                _handle_stream_event(raw)
+            elif not line:
+                dispatch_event()
+        # 兼容最后一个事件没有以空行结束的响应。
+        dispatch_event()
 
 
 def _thread_interrupts(state: dict) -> list:
@@ -160,9 +185,15 @@ def chat(message: str, thread_id: str | None) -> dict:
     #    否则作为新消息发送。多轮上下文由服务端 PostgreSQL checkpoint 保存。
     state = get_json(f"{LANGGRAPH_URL}/threads/{thread_id}/state")
     if _thread_interrupts(state):
-        user_input = {"type": "command", "resume": message}
+        # Agent Server REST 协议要求 command 与 input 同为请求顶层字段。
+        # 把 Command 塞进 input 会被当作普通图状态，无法恢复 interrupt。
+        run_data = {"command": {"resume": message}}
     else:
-        user_input = {"messages": [{"role": "human", "content": message}]}
+        run_data = {
+            "input": {
+                "messages": [{"role": "human", "content": message}]
+            }
+        }
 
     # 3) 运行主图：updates 模式流式接口，终端逐节点打印日志。
     #    注意：Agent Server 的 stream_mode 只接受 values/messages/updates/
@@ -174,59 +205,72 @@ def chat(message: str, thread_id: str | None) -> dict:
         f"{LANGGRAPH_URL}/threads/{thread_id}/runs/stream",
         {
             "assistant_id": ASSISTANT_ID,
-            "input": user_input,
+            **run_data,
             "config": {"configurable": {"user_id": USER_ID}},
             "stream_mode": ["updates"],
+            "stream_subgraphs": True,
         },
     )
 
-    # 4) 取最新状态：最后一条 AI 消息 + 中断标记
+    # 4) 取最新状态：当前中断提示优先，其次才是最后一条 AI 消息。
+    # 中断本身不写入 messages；如果先读取历史 AI 消息，会把上一轮答案
+    # 错当成本轮提示，导致用户看不到当前需要确认或补充的内容。
     state = get_json(f"{LANGGRAPH_URL}/threads/{thread_id}/state")
     values = state.get("values") or {}
     messages = values.get("messages") or []
-    reply = ""
-    for msg in reversed(messages):
-        content = msg.get("content")
-        if msg.get("type") == "ai" and isinstance(content, str) and content.strip():
-            reply = content
-            break
-    # 中断数据在响应顶层 interrupts（兼容旧格式 values.__interrupt__）
+
+    # 中断数据在响应顶层 interrupts（兼容旧格式 values.__interrupt__）。
     interrupts = _thread_interrupts(state)
     interrupted = bool(interrupts)
     interrupt_data = None
     if interrupted and isinstance(interrupts[0], dict):
         entry = interrupts[0]
         # entry 是 {id, value, ...} 时取 value；个别接口直接给 payload 时就用 entry
-        interrupt_data = entry.get("value") or entry
-    if not reply:
-        # 兜底 1：中断提示文字。信息收集/预订确认等中断发生时，
-        # 消息流里没有 AI 文本，提示都在 interrupt 的 value 里。
-        if interrupted and isinstance(interrupt_data, dict):
+        interrupt_data = entry["value"] if "value" in entry else entry
+
+    reply = ""
+    if interrupted:
+        if isinstance(interrupt_data, dict):
             reply = interrupt_data.get("message") or str(interrupt_data)
-        # 兜底 2：信息收集未完成（例如 resume 后仍缺字段且达到调用上限，
+        elif interrupt_data is not None:
+            reply = str(interrupt_data)
+
+    if not reply:
+        # 没有中断提示时，读取本轮正常生成的最后一条 AI 消息。
+        for msg in reversed(messages):
+            content = msg.get("content")
+            if (
+                msg.get("type") == "ai"
+                and isinstance(content, str)
+                and content.strip()
+            ):
+                reply = content
+                break
+
+    if not reply:
+        # 兜底 1：信息收集未完成（例如 resume 后仍缺字段且达到调用上限，
         # 图以 incomplete 结束），把缺少的字段翻译成中文提示。
-        if not reply:
-            missing = None
-            if isinstance(interrupt_data, dict):
-                missing = interrupt_data.get("missing_required_fields")
-            if not missing:
-                missing = values.get("missing_required_fields") or []
-            if missing:
-                labels = {
-                    "city": "租房城市",
-                    "budget_min": "最低预算",
-                    "budget_max": "最高预算",
-                    "districts": "区域",
-                    "room_types": "房型",
-                    "rental_mode": "租赁方式",
-                    "phone": "手机号",
-                    "house_title": "房源名称",
-                    "check_in_date": "入住日期",
-                    "check_out_date": "退房日期",
-                }
-                names = "、".join(labels.get(field, str(field)) for field in missing)
-                reply = f"信息收集还未完成，还需要：{names}。请直接告诉我。"
-        # 兜底 3：图正常结束但没有任何文字输出，给一个可读提示而非空回复
+        missing = None
+        if isinstance(interrupt_data, dict):
+            missing = interrupt_data.get("missing_required_fields")
+        if not missing:
+            missing = values.get("missing_required_fields") or []
+        if missing:
+            labels = {
+                "city": "租房城市",
+                "budget_min": "最低预算",
+                "budget_max": "最高预算",
+                "districts": "区域",
+                "room_types": "房型",
+                "rental_mode": "租赁方式",
+                "phone": "手机号",
+                "house_title": "房源名称",
+                "check_in_date": "入住日期",
+                "check_out_date": "退房日期",
+            }
+            names = "、".join(labels.get(field, str(field)) for field in missing)
+            reply = f"信息收集还未完成，还需要：{names}。请直接告诉我。"
+        # 兜底 2：图正常结束但没有任何文字输出，给一个可读提示而非空回复
         if not reply:
             reply = "已收到您的消息，但没有生成回复。请换个说法再试一次，或直接告诉我您的需求。"
     return {

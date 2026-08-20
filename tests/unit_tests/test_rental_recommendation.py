@@ -15,7 +15,7 @@ from agent.node.rental_recommendation import (
     RentalRecommendationNodes,
 )
 from agent.node.database_query import SQLQueryPlan
-from agent.rental_recommendation import build_rental_recommendation_graph
+from agent.graph.rental_recommendation import build_rental_recommendation_graph
 from agent.state.information_collection import RecommendInformation
 from agent.state.rental_recommendation import RentalRecommendationState
 

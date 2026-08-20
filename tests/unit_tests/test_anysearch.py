@@ -13,7 +13,7 @@ from agent.common.browser_reader import _compact_text, _is_allowed_url
 from agent.common.vision import VisionEvidence
 from agent.node import web_search as web_search_nodes
 from agent.node.web_search import WebPageProcessingNodes
-from agent.web_search import build_web_search_graph, web_search_graph
+from agent.graph.web_search import build_web_search_graph, web_search_graph
 
 class AnySearchToolTests(unittest.TestCase):
     @patch("agent.common.anysearch.httpx.post")
@@ -87,13 +87,12 @@ class BrowserReaderTests(unittest.TestCase):
 
 class WebSearchSubgraphTests(unittest.TestCase):
     def test_formal_subgraph_contains_complete_search_pipeline(self) -> None:
-        """正式子图应包含动态分发、单网页子图、聚合和答案生成。"""
+        """正式子图应包含搜索、单网页子图、聚合和答案生成。"""
 
         node_names = set(web_search_graph.get_graph().nodes)
         self.assertTrue(
             {
                 "anysearch_search",
-                "dispatch_webpages",
                 "process_webpage",
                 "finalize_webpages",
                 "generate_answer",

@@ -1,4 +1,4 @@
-"""可复用的自然语言单表只读查询子图。"""
+"""可复用的自然语言单表只读查询子图编排。"""
 
 from collections.abc import Callable, Collection
 from typing import Any, Literal

@@ -1,4 +1,4 @@
-"""可单独调试、也可嵌入主图的独立上下文管理图。"""
+"""可单独调试、也可嵌入主图的独立上下文管理图编排。"""
 
 from langgraph.graph import END, START, StateGraph
 

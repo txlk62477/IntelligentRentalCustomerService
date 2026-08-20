@@ -20,7 +20,7 @@ from agent.node.preferences import (
     _build_preference_delta,
     save_preferences,
 )
-from agent.preferences import save_preferences_graph
+from agent.graph.preferences import save_preferences_graph
 
 
 class FakePreferenceExtractionModel:

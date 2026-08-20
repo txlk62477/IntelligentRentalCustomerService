@@ -1,4 +1,4 @@
-"""历史订单子图：数量识别、参数化查询与固定格式结果。"""
+"""历史订单子图编排：数量识别、参数化查询与固定格式结果。"""
 
 from collections.abc import Callable
 from typing import Any

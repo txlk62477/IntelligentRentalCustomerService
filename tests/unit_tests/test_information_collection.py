@@ -10,7 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
 from agent.common.collection import CollectionSpec, find_missing_required_fields
-from agent.information_collection import build_information_collection_graph
+from agent.graph.information_collection import build_information_collection_graph
 from agent.node.information_collection import InformationCollectionNodes
 from agent.state.information_collection import (
     RecommendCollectionState,

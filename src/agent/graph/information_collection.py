@@ -1,4 +1,4 @@
-"""可复用的必要信息收集子图编排。"""
+"""可复用的必要信息收集子图编排入口。"""
 
 from collections.abc import Callable
 from typing import Any, Literal
