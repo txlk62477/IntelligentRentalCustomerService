@@ -8,7 +8,11 @@ from langgraph.graph import END, START, StateGraph
 from agent.common.booking_db import BookingDB, PostgresBookingDB
 from agent.common.llm import build_chat_model
 from agent.node.order_history import OrderHistoryNodes
-from agent.state.order_history import OrderHistoryState
+from agent.state.order_history import (
+    OrderHistoryInput,
+    OrderHistoryOutput,
+    OrderHistoryState,
+)
 
 
 def build_order_history_graph(
@@ -23,7 +27,11 @@ def build_order_history_graph(
         booking_db_factory=booking_db_factory,
         model_factory=model_factory,
     )
-    builder = StateGraph(OrderHistoryState)
+    builder = StateGraph(
+        OrderHistoryState,
+        input_schema=OrderHistoryInput,
+        output_schema=OrderHistoryOutput,
+    )
     builder.add_node("reset", nodes.reset)
     builder.add_node("extract_order_limit", nodes.extract_order_limit)
     builder.add_node("query_orders", nodes.query_orders)

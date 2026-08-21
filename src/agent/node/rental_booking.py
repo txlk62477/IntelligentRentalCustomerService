@@ -48,7 +48,7 @@ class RentalBookingNodes:
         self._booking_db_factory = booking_db_factory
         self._model_factory = model_factory
 
-    def reset(self, state: Mapping[str, Any]) -> dict[str, Any]:
+    def initialize(self, state: Mapping[str, Any]) -> dict[str, Any]:
         """进入预订流程时初始化内部状态，不覆盖用户已提供的收集字段。"""
 
         return {
@@ -64,27 +64,18 @@ class RentalBookingNodes:
             "query_status": "pending",
             "query_result": "",
             "query_error": "",
+            "order_no": "",
+            "order_info": {},
         }
 
-    def prepare_house_query_request(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        """为房源存在性检查子图生成自然语言查询请求。"""
-
-        title = (state.get("house_title") or "").strip()
-        return {
-            "query_request": (
-                f"查询 house 表中标题包含「{title}」的房源是否存在，"
-                "只返回 id、title、price 三列，最多 1 条。"
-            ),
-            "table_name": "house",
-            "max_rows": 1,
-            "query_status": "pending",
-            "query_error": "",
-        }
-
-    def validate_inputs(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        """不调用模型，只校验手机号和日期格式。"""
+    def prepare_house_validation(
+        self,
+        state: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """校验预订信息，并在通过后准备房源存在性查询。"""
 
         phone = (state.get("phone") or "").strip()
+        title = (state.get("house_title") or "").strip()
         check_in = (state.get("check_in_date") or "").strip()
         check_out = (state.get("check_out_date") or "").strip()
 
@@ -102,10 +93,21 @@ class RentalBookingNodes:
 
         if errors:
             return {
-                "booking_status": "failed",
+                "booking_status": "input_invalid",
                 "booking_error": "；".join(errors),
             }
-        return {"booking_status": "validating", "booking_error": ""}
+        return {
+            "booking_status": "validating_house",
+            "booking_error": "",
+            "query_request": (
+                f"查询 house 表中标题包含「{title}」的房源是否存在，"
+                "只返回 id、title、price 三列，最多 1 条。"
+            ),
+            "table_name": "house",
+            "max_rows": 1,
+            "query_status": "pending",
+            "query_error": "",
+        }
 
     def create_order(self, state: Mapping[str, Any]) -> dict[str, Any]:
         """在写适配器的事务内创建订单，并把结果写回状态。
@@ -120,7 +122,7 @@ class RentalBookingNodes:
         user_id = (state.get("user_id") or "").strip()
         if not user_id:
             return {
-                "booking_status": "failed",
+                "booking_status": "order_failed",
                 "booking_error": "缺少用户身份（user_id），无法创建订单",
             }
 
@@ -136,7 +138,7 @@ class RentalBookingNodes:
             selected = self._confirm_house_selection(result.candidates)
             if selected is None:
                 return {
-                    "booking_status": "failed",
+                    "booking_status": "order_failed",
                     "booking_error": "未能识别您选择的房源，请从候选中选择一套",
                 }
             result = self._booking_db_factory().create_booking(
@@ -149,10 +151,13 @@ class RentalBookingNodes:
         if not result.success:
             if result.candidates:
                 return {
-                    "booking_status": "failed",
+                    "booking_status": "order_failed",
                     "booking_error": "房源匹配异常，请重新发起预订",
                 }
-            return {"booking_status": "failed", "booking_error": result.error}
+            return {
+                "booking_status": "order_failed",
+                "booking_error": result.error,
+            }
 
         return {
             "booking_status": "success",
@@ -260,23 +265,26 @@ class RentalBookingNodes:
             HumanMessage(content=answer),
         ]
 
-    def mark_house_unavailable(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        """房源不存在或查询失败时统一返回固定错误。"""
+    def generate_answer(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        """归一化最终预订状态，并生成唯一的用户可见回复。"""
 
-        return {"booking_status": "failed", "booking_error": "该房源不存在"}
+        status = state.get("booking_status")
+        error = str(state.get("booking_error") or "").strip()
+        if state.get("collection_status") != "complete":
+            status = "information_incomplete"
+            missing = list(state.get("missing_required_fields", []))
+            labels = [BOOKING_REQUIRED_FIELDS.get(name, name) for name in missing]
+            error = "仍缺少必要信息：" + "、".join(labels)
+        elif status == "validating_house":
+            query_status = state.get("query_status")
+            if query_status == "empty":
+                status = "house_not_found"
+                error = "该房源不存在"
+            elif query_status == "failed":
+                status = "house_query_failed"
+                error = "房源查询暂时不可用，请稍后重试"
 
-    def collection_incomplete_answer(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        """信息收集达到次数上限仍缺字段时，给出固定失败回复。"""
-
-        missing = list(state.get("missing_required_fields", []))
-        labels = [BOOKING_REQUIRED_FIELDS.get(name, name) for name in missing]
-        content = "暂时无法为您预订，因为仍缺少必要信息：" + "、".join(labels) + "。"
-        return {"messages": [AIMessage(content=content)]}
-
-    def format_result(self, state: Mapping[str, Any]) -> dict[str, Any]:
-        """按固定格式返回预订成功或失败消息。"""
-
-        if state.get("booking_status") == "success":
+        if status == "success":
             info = state.get("order_info") or {}
             price_text = format_price(info.get("price"))
             content = (
@@ -286,5 +294,9 @@ class RentalBookingNodes:
                 f"退房：{info.get('check_out_date', '')}，月租：{price_text}元"
             )
         else:
-            content = "预订失败：" + (state.get("booking_error") or "未知原因")
-        return {"messages": [AIMessage(content=content)]}
+            content = "预订失败：" + (error or "未知原因")
+        return {
+            "booking_status": status,
+            "booking_error": error,
+            "messages": [AIMessage(content=content)],
+        }

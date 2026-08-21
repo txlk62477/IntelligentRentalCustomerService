@@ -13,7 +13,11 @@ from agent.common.llm import build_chat_model
 from agent.graph.database_query import build_database_query_graph
 from agent.graph.information_collection import build_information_collection_graph
 from agent.node.rental_booking import RentalBookingNodes
-from agent.state.rental_booking import BookingState
+from agent.state.rental_booking import (
+    BookingState,
+    RentalBookingInput,
+    RentalBookingOutput,
+)
 
 
 class BookingInformation(BaseModel):
@@ -70,46 +74,42 @@ def build_rental_booking_graph(
         name=f"{name}_house_query",
     )
 
-    builder = StateGraph(BookingState)
-    builder.add_node("reset", nodes.reset)
+    builder = StateGraph(
+        BookingState,
+        input_schema=RentalBookingInput,
+        output_schema=RentalBookingOutput,
+    )
+    builder.add_node("initialize", nodes.initialize)
     builder.add_node("information_collection", collection_subgraph)
     builder.add_node(
-        "collection_incomplete_answer", nodes.collection_incomplete_answer
+        "prepare_house_validation", nodes.prepare_house_validation
     )
-    builder.add_node("validate_inputs", nodes.validate_inputs)
-    builder.add_node(
-        "prepare_house_query_request", nodes.prepare_house_query_request
-    )
-    builder.add_node("validate_house", house_query_subgraph)
-    builder.add_node("mark_house_unavailable", nodes.mark_house_unavailable)
+    builder.add_node("check_house", house_query_subgraph)
     builder.add_node("create_order", nodes.create_order)
-    builder.add_node("format_result", nodes.format_result)
+    builder.add_node("generate_answer", nodes.generate_answer)
 
-    builder.add_edge(START, "reset")
-    builder.add_edge("reset", "information_collection")
+    builder.add_edge(START, "initialize")
+    builder.add_edge("initialize", "information_collection")
     builder.add_conditional_edges(
         "information_collection",
         _route_after_collection,
         {
-            "validate": "validate_inputs",
-            "incomplete": "collection_incomplete_answer",
+            "validate": "prepare_house_validation",
+            "incomplete": "generate_answer",
         },
     )
-    builder.add_edge("collection_incomplete_answer", END)
     builder.add_conditional_edges(
-        "validate_inputs",
+        "prepare_house_validation",
         _route_after_input_validation,
-        {"query": "prepare_house_query_request", "fail": "format_result"},
+        {"query": "check_house", "fail": "generate_answer"},
     )
-    builder.add_edge("prepare_house_query_request", "validate_house")
     builder.add_conditional_edges(
-        "validate_house",
-        _route_after_house_validation,
-        {"create": "create_order", "fail": "mark_house_unavailable"},
+        "check_house",
+        _route_after_house_check,
+        {"create": "create_order", "fail": "generate_answer"},
     )
-    builder.add_edge("mark_house_unavailable", "format_result")
-    builder.add_edge("create_order", "format_result")
-    builder.add_edge("format_result", END)
+    builder.add_edge("create_order", "generate_answer")
+    builder.add_edge("generate_answer", END)
     return builder.compile(name=name)
 
 
@@ -120,10 +120,14 @@ def _route_after_collection(state: dict[str, Any]) -> Literal["validate", "incom
 def _route_after_input_validation(
     state: dict[str, Any],
 ) -> Literal["query", "fail"]:
-    return "query" if state.get("booking_status") == "validating" else "fail"
+    return (
+        "query"
+        if state.get("booking_status") == "validating_house"
+        else "fail"
+    )
 
 
-def _route_after_house_validation(
+def _route_after_house_check(
     state: dict[str, Any],
 ) -> Literal["create", "fail"]:
     return "create" if state.get("query_status") == "success" else "fail"

@@ -116,17 +116,29 @@ def _house_row() -> str:
     return "[{'id': 11000010001, 'title': '合肥北城一号院', 'price': 2200}]"
 
 
-def _booking_input(**overrides: object) -> dict:
-    base: dict[str, object] = {
-        "messages": [HumanMessage(content="我要预订合肥北城的房子")],
+def _booking_input() -> dict:
+    return {
+        "messages": [
+            HumanMessage(
+                content=(
+                    "我要预订合肥北城，手机号13800138000，"
+                    "2026-09-01入住，2026-09-05退房"
+                )
+            )
+        ],
+        "user_id": "lk",
+    }
+
+
+def _booking_information(**overrides: object) -> dict:
+    information: dict[str, object] = {
         "phone": "13800138000",
         "house_title": "合肥北城",
         "check_in_date": "2026-09-01",
         "check_out_date": "2026-09-05",
-        "user_id": "lk",
     }
-    base.update(overrides)
-    return base
+    information.update(overrides)
+    return information
 
 
 def _success_result() -> BookingCreateResult:
@@ -140,13 +152,17 @@ def _success_result() -> BookingCreateResult:
 
 
 class RentalBookingNodeTests(unittest.TestCase):
-    def test_collection_incomplete_answer_lists_missing_fields(self) -> None:
+    def test_generate_answer_lists_missing_fields(self) -> None:
         nodes = RentalBookingNodes(booking_db_factory=lambda: FakeBookingDB([]))
 
-        result = nodes.collection_incomplete_answer(
-            {"missing_required_fields": ["phone", "house_title"]}
+        result = nodes.generate_answer(
+            {
+                "collection_status": "incomplete",
+                "missing_required_fields": ["phone", "house_title"],
+            }
         )
 
+        self.assertEqual(result["booking_status"], "information_incomplete")
         self.assertIn("手机号", result["messages"][0].content)
         self.assertIn("房源名称", result["messages"][0].content)
 
@@ -186,6 +202,15 @@ class RentalBookingGraphTests(unittest.TestCase):
             name="test_rental_booking",
         )
 
+    @staticmethod
+    def _run_with_internal_state(graph, input_state) -> dict:
+        """通过 values 流读取被公开输出 Schema 隐藏的内部过程状态。"""
+
+        states = list(graph.stream(input_state, stream_mode="values"))
+        if not states:
+            raise AssertionError("预订子图没有产生状态快照")
+        return states[-1]
+
     def test_graph_contains_booking_pipeline(self) -> None:
         graph = self._graph(
             FakeBookingModel([{}]),
@@ -193,27 +218,41 @@ class RentalBookingGraphTests(unittest.TestCase):
             FakeBookingDB([]),
         )
         nodes = set(graph.get_graph().nodes)
+        input_properties = graph.get_input_jsonschema()["properties"]
+        output_properties = graph.get_output_jsonschema()["properties"]
 
+        self.assertEqual(set(input_properties), {"messages", "user_id"})
+        self.assertEqual(set(output_properties), {"messages"})
         self.assertTrue(
             {
-                "reset",
+                "initialize",
                 "information_collection",
-                "validate_inputs",
-                "prepare_house_query_request",
-                "validate_house",
+                "prepare_house_validation",
+                "check_house",
                 "create_order",
-                "format_result",
+                "generate_answer",
             }
             <= nodes
         )
+        self.assertTrue(
+            {
+                "reset",
+                "collection_incomplete_answer",
+                "validate_inputs",
+                "prepare_house_query_request",
+                "validate_house",
+                "mark_house_unavailable",
+                "format_result",
+            }.isdisjoint(nodes)
+        )
 
     def test_complete_booking_creates_order_and_returns_fixed_format(self) -> None:
-        model = FakeBookingModel([{}])
+        model = FakeBookingModel([_booking_information()])
         tools = FakeBookingSQLTools([_house_row()])
         booking_db = FakeBookingDB([_success_result()])
         graph = self._graph(model, tools, booking_db)
 
-        result = graph.invoke(_booking_input())
+        result = self._run_with_internal_state(graph, _booking_input())
 
         self.assertEqual(result["booking_status"], "success")
         self.assertEqual(
@@ -237,72 +276,87 @@ class RentalBookingGraphTests(unittest.TestCase):
     def test_invalid_phone_returns_error_without_database_access(self) -> None:
         tools = FakeBookingSQLTools([])
         booking_db = FakeBookingDB([])
-        graph = self._graph(FakeBookingModel([{}]), tools, booking_db)
-
-        result = graph.invoke(
-            _booking_input(phone="12345")
+        graph = self._graph(
+            FakeBookingModel([_booking_information(phone="12345")]),
+            tools,
+            booking_db,
         )
 
-        self.assertEqual(result["booking_status"], "failed")
+        result = self._run_with_internal_state(
+            graph,
+            _booking_input(),
+        )
+
+        self.assertEqual(result["booking_status"], "input_invalid")
         self.assertIn("手机号格式不正确", result["messages"][-1].content)
         self.assertEqual(len(tools.executed_queries), 0)
         self.assertEqual(len(booking_db.calls), 0)
 
     def test_check_out_before_check_in_returns_error(self) -> None:
         graph = self._graph(
-            FakeBookingModel([{}]),
+            FakeBookingModel(
+                [
+                    _booking_information(
+                        check_in_date="2026-09-05",
+                        check_out_date="2026-09-01",
+                    )
+                ]
+            ),
             FakeBookingSQLTools([]),
             FakeBookingDB([]),
         )
 
-        result = graph.invoke(
-            _booking_input(
-                check_in_date="2026-09-05",
-                check_out_date="2026-09-01",
-            )
+        result = self._run_with_internal_state(
+            graph,
+            _booking_input(),
         )
 
-        self.assertEqual(result["booking_status"], "failed")
+        self.assertEqual(result["booking_status"], "input_invalid")
         self.assertIn("退房日期必须晚于入住日期", result["messages"][-1].content)
 
     def test_invalid_date_format_returns_error(self) -> None:
         graph = self._graph(
-            FakeBookingModel([{}]),
+            FakeBookingModel(
+                [_booking_information(check_in_date="2026/09/01")]
+            ),
             FakeBookingSQLTools([]),
             FakeBookingDB([]),
         )
 
-        result = graph.invoke(
-            _booking_input(check_in_date="2026/09/01")
+        result = self._run_with_internal_state(
+            graph,
+            _booking_input(),
         )
 
-        self.assertEqual(result["booking_status"], "failed")
+        self.assertEqual(result["booking_status"], "input_invalid")
         self.assertIn("日期格式不正确", result["messages"][-1].content)
 
     def test_house_not_found_returns_fixed_error(self) -> None:
         tools = FakeBookingSQLTools([""])
         booking_db = FakeBookingDB([])
-        graph = self._graph(FakeBookingModel([{}]), tools, booking_db)
+        graph = self._graph(
+            FakeBookingModel([_booking_information()]), tools, booking_db
+        )
 
-        result = graph.invoke(_booking_input())
+        result = self._run_with_internal_state(graph, _booking_input())
 
-        self.assertEqual(result["booking_status"], "failed")
+        self.assertEqual(result["booking_status"], "house_not_found")
         self.assertIn("该房源不存在", result["messages"][-1].content)
         self.assertEqual(len(booking_db.calls), 0)
 
     def test_house_query_failure_retries_then_returns_not_found(self) -> None:
         tools = FailingExecuteSQLTools()
         model = FakeBookingModel(
-            [{}], query_plans=[_house_query_plan()] * 3
+            [_booking_information()], query_plans=[_house_query_plan()] * 3
         )
         booking_db = FakeBookingDB([])
         graph = self._graph(model, tools, booking_db)
 
-        result = graph.invoke(_booking_input())
+        result = self._run_with_internal_state(graph, _booking_input())
 
         self.assertEqual(result["query_status"], "failed")
-        self.assertEqual(result["booking_status"], "failed")
-        self.assertIn("该房源不存在", result["messages"][-1].content)
+        self.assertEqual(result["booking_status"], "house_query_failed")
+        self.assertIn("房源查询暂时不可用", result["messages"][-1].content)
 
     def test_date_overlap_rejected_by_booking_db(self) -> None:
         tools = FakeBookingSQLTools([_house_row()])
@@ -313,11 +367,13 @@ class RentalBookingGraphTests(unittest.TestCase):
                 )
             ]
         )
-        graph = self._graph(FakeBookingModel([{}]), tools, booking_db)
+        graph = self._graph(
+            FakeBookingModel([_booking_information()]), tools, booking_db
+        )
 
-        result = graph.invoke(_booking_input())
+        result = self._run_with_internal_state(graph, _booking_input())
 
-        self.assertEqual(result["booking_status"], "failed")
+        self.assertEqual(result["booking_status"], "order_failed")
         self.assertIn("已被预订", result["messages"][-1].content)
         self.assertEqual(len(tools.executed_queries), 1)
 
@@ -344,7 +400,9 @@ class RentalBookingGraphTests(unittest.TestCase):
         )
         tools = FakeBookingSQLTools([_house_row()])
         subgraph = self._graph(
-            FakeBookingModel([{}], selections=[2]), tools, booking_db
+            FakeBookingModel([_booking_information()], selections=[2]),
+            tools,
+            booking_db,
         )
         parent = StateGraph(BookingState)
         parent.add_node("booking", subgraph)
@@ -362,7 +420,6 @@ class RentalBookingGraphTests(unittest.TestCase):
 
         result = graph.invoke(Command(resume="预定第二套"), config)
 
-        self.assertEqual(result["booking_status"], "success")
         self.assertEqual(
             booking_db.calls[-1]["house_title"],
             "合租·泊澜地小区 3室2厅1卫 有地铁 房子",
@@ -385,7 +442,9 @@ class RentalBookingGraphTests(unittest.TestCase):
         )
         tools = FakeBookingSQLTools([_house_row()])
         subgraph = self._graph(
-            FakeBookingModel([{}], selections=[None]), tools, booking_db
+            FakeBookingModel([_booking_information()], selections=[None]),
+            tools,
+            booking_db,
         )
         parent = StateGraph(BookingState)
         parent.add_node("booking", subgraph)
@@ -402,7 +461,6 @@ class RentalBookingGraphTests(unittest.TestCase):
 
         result = graph.invoke(Command(resume="随便哪套都行"), config)
 
-        self.assertEqual(result["booking_status"], "failed")
         self.assertIn("未能识别", result["messages"][-1].content)
 
     def test_collection_interrupt_asks_for_missing_fields_then_resumes(
@@ -451,11 +509,11 @@ class RentalBookingGraphTests(unittest.TestCase):
             config,
         )
 
-        self.assertEqual(result["booking_status"], "success")
-        self.assertEqual(
-            result["order_no"], "11111111-2222-3333-4444-555555555555"
-        )
         self.assertIn("预订成功", result["messages"][-1].content)
+        self.assertIn(
+            "11111111-2222-3333-4444-555555555555",
+            result["messages"][-1].content,
+        )
 
 
 if __name__ == "__main__":

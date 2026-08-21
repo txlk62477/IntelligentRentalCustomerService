@@ -101,12 +101,34 @@ class OrderHistoryGraphTests(unittest.TestCase):
 
         return {"messages": [HumanMessage(content=content)], "user_id": user_id}
 
+    @staticmethod
+    def _run_with_internal_state(graph, input_state) -> dict:
+        """通过 values 流读取被公开输出 Schema 隐藏的内部过程状态。"""
+
+        states = list(graph.stream(input_state, stream_mode="values"))
+        if not states:
+            raise AssertionError("历史订单子图没有产生状态快照")
+        return states[-1]
+
+    def test_graph_exposes_small_public_schema(self) -> None:
+        graph = self._graph(lambda: FakeOrderHistoryModel([]), FakeOrderHistoryDB([]))
+
+        input_properties = graph.get_input_jsonschema()["properties"]
+        output_properties = graph.get_output_jsonschema()["properties"]
+
+        self.assertEqual(set(input_properties), {"messages", "user_id"})
+        self.assertEqual(set(output_properties), {"messages"})
+
+        result = graph.invoke(self._history_input("查订单"))
+        self.assertEqual(set(result), {"messages"})
+
     def test_default_limit_returns_one_recent_order(self) -> None:
         model = FakeOrderHistoryModel([None])  # 用户未说数量
         db = FakeOrderHistoryDB([_order(1), _order(2)])
         graph = self._graph(lambda: model, db)
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             self._history_input("查一下我的订单")
         )
 
@@ -124,7 +146,8 @@ class OrderHistoryGraphTests(unittest.TestCase):
         db = FakeOrderHistoryDB([_order(1), _order(2), _order(3)])
         graph = self._graph(lambda: model, db)
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             self._history_input("最近的三个订单")
         )
 
@@ -138,7 +161,8 @@ class OrderHistoryGraphTests(unittest.TestCase):
         db = FakeOrderHistoryDB([])
         graph = self._graph(lambda: model, db)
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             self._history_input("查订单")
         )
 
@@ -151,7 +175,10 @@ class OrderHistoryGraphTests(unittest.TestCase):
         db = FakeOrderHistoryDB([_order(1)])
         graph = self._graph(lambda: model, db)
 
-        result = graph.invoke({"messages": [HumanMessage(content="查订单")]})
+        result = self._run_with_internal_state(
+            graph,
+            {"messages": [HumanMessage(content="查订单")]},
+        )
 
         self.assertEqual(result["history_status"], "failed")
         self.assertIn("缺少用户身份", result["messages"][-1].content)
@@ -164,7 +191,8 @@ class OrderHistoryGraphTests(unittest.TestCase):
             db,
         )
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             self._history_input("最近的三个订单")
         )
 
@@ -182,7 +210,8 @@ class OrderHistoryGraphTests(unittest.TestCase):
         db = FailingDB([])
         graph = self._graph(lambda: model, db)
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             self._history_input("查订单")
         )
 

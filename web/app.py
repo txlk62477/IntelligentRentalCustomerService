@@ -78,7 +78,7 @@ PROGRESS_LABELS = {
     "playwright_read_page": "读取网页动态内容",
     "analyze_page_visuals": "分析网页可视信息",
     "finalize_webpages": "汇总网页证据",
-    "generate_answer": "根据搜索结果生成回答",
+    "generate_answer": "生成回答",
     "generate_search_failure_answer": "生成联网失败说明",
     "extract_current_requirements": "整理当前租房条件",
     "prefill_from_preferences": "使用已有偏好补全条件",
@@ -87,14 +87,12 @@ PROGRESS_LABELS = {
     "extract_information": "提取您补充的信息",
     "evaluate_collection": "检查必要信息是否齐全",
     "ask_for_missing_information": "准备补充信息提示",
-    "collection_incomplete_answer": "说明尚缺少的条件",
     "prepare_house_query_request": "准备房源查询条件",
     "generate_sql": "生成查询语句",
     "execute_query": "查询匹配房源",
     "respond_to_query_result": "生成房源推荐",
-    "validate_inputs": "检查预订信息",
-    "validate_house": "确认房源状态",
-    "mark_house_unavailable": "更新房源状态",
+    "prepare_house_validation": "检查预订信息",
+    "check_house": "确认房源状态",
     "create_order": "创建预订订单",
     "extract_order_limit": "整理订单查询条件",
     "query_orders": "查询历史订单",
@@ -112,7 +110,7 @@ PROGRESS_DESCRIPTIONS = {
     "playwright_read_page": "正在加载网页并提取动态渲染后的内容。",
     "analyze_page_visuals": "正在识别网页截图中的时间、价格和状态等信息。",
     "finalize_webpages": "正在整理文本、JSON 和视觉识别证据。",
-    "generate_answer": "正在根据可靠来源生成一个综合结论。",
+    "generate_answer": "正在根据业务处理结果生成最终回答。",
     "generate_search_failure_answer": "联网结果不足，正在生成安全说明。",
     "extract_current_requirements": "只从您当前这轮消息中提取租房条件。",
     "prefill_from_preferences": "只用已保存的偏好补充当前缺少的条件。",
@@ -121,14 +119,12 @@ PROGRESS_DESCRIPTIONS = {
     "extract_information": "只提取您最新补充的租房信息。",
     "evaluate_collection": "再次检查必要租房条件是否已齐全。",
     "ask_for_missing_information": "准备请您补充尚缺少的必要信息。",
-    "collection_incomplete_answer": "信息收集未完成，正在整理缺少项。",
     "prepare_house_query_request": "把已确认条件转成房源查询请求。",
     "generate_sql": "根据城市、区域和预算生成只读查询语句。",
     "execute_query": "正在 PostgreSQL 中查询严格匹配的数据。",
     "respond_to_query_result": "正在根据查询状态生成房源推荐或结果说明。",
-    "validate_inputs": "检查房源、入住日期和退房日期是否有效。",
-    "validate_house": "正在确认目标房源是否存在且可预订。",
-    "mark_house_unavailable": "目标房源当前无法完成预订。",
+    "prepare_house_validation": "检查房源、手机号和入住日期是否有效。",
+    "check_house": "正在确认目标房源是否存在且可预订。",
     "create_order": "正在事务中校验日期并创建订单。",
     "format_result": "正在把业务处理结果整理成可读回复。",
     "extract_order_limit": "识别您想查看的最近订单数量。",
@@ -574,7 +570,7 @@ def _progress_detail(node: str, data: object) -> str:
         if isinstance(orders, list):
             return f"已查到 {len(orders)} 笔历史订单。"
 
-    if node in {"validate_inputs", "create_order"}:
+    if node in {"prepare_house_validation", "create_order"}:
         title = str(data.get("house_title") or "").strip()
         info = data.get("order_info")
         if isinstance(info, dict):
