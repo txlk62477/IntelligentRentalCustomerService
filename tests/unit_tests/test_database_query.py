@@ -18,6 +18,7 @@ class FakeQueryModel:
         self._plans = deque(plans)
         self.method = None
         self.messages = None
+        self.message_history: list = []
 
     def with_structured_output(self, schema, *, method=None):
         if schema is not SQLQueryPlan:
@@ -28,6 +29,7 @@ class FakeQueryModel:
         class StructuredInvoker:
             def invoke(self, messages):
                 owner.messages = messages
+                owner.message_history.append(messages)
                 return SQLQueryPlan.model_validate(owner._plans.popleft())
 
         return StructuredInvoker()
@@ -57,6 +59,25 @@ class FailingChecker(FakeSQLTools):
     def check_query(self, query: str) -> str:
         self.checked_queries.append(query)
         raise RuntimeError("checker unavailable")
+
+
+class RewritingOnceChecker(FakeSQLTools):
+    def __init__(self, results: list[str]) -> None:
+        super().__init__(results)
+        self._should_rewrite = True
+
+    def check_query(self, query: str) -> str:
+        self.checked_queries.append(query)
+        if self._should_rewrite:
+            self._should_rewrite = False
+            return query.replace('"price"', '"monthly_price"', 1)
+        return query
+
+
+class FailingSchemaInspector(FakeSQLTools):
+    def inspect_schema(self, table_name: str) -> str:
+        self.schema_tables.append(table_name)
+        raise RuntimeError("schema unavailable")
 
 
 def _plan() -> dict:
@@ -116,6 +137,54 @@ class DatabaseQueryCompilerTests(unittest.TestCase):
 
 
 class DatabaseQueryGraphTests(unittest.TestCase):
+    @staticmethod
+    def _run_with_internal_state(graph, input_state) -> dict:
+        """运行查询图并返回 values 流中的最终完整内部状态。"""
+
+        states = list(graph.stream(input_state, stream_mode="values"))
+        if not states:
+            raise AssertionError("数据库查询图没有产生状态快照")
+        return states[-1]
+
+    def test_graph_exposes_small_public_schema(self) -> None:
+        graph = build_database_query_graph(
+            allowed_tables={"house"},
+            model_factory=lambda: FakeQueryModel([]),
+            sql_tools_factory=lambda _model: FakeSQLTools([]),
+        )
+
+        input_properties = graph.get_input_jsonschema()["properties"]
+        output_properties = graph.get_output_jsonschema()["properties"]
+
+        self.assertEqual(
+            set(input_properties),
+            {"query_request", "table_name", "max_rows"},
+        )
+        self.assertEqual(
+            set(output_properties),
+            {"query_status", "query_result", "query_error"},
+        )
+
+    def test_graph_uses_merged_sql_nodes(self) -> None:
+        graph = build_database_query_graph(
+            allowed_tables={"house"},
+            model_factory=lambda: FakeQueryModel([]),
+            sql_tools_factory=lambda _model: FakeSQLTools([]),
+        )
+
+        node_names = set(graph.get_graph().nodes)
+
+        self.assertTrue({"generate_sql", "check_sql"} <= node_names)
+        self.assertTrue(
+            {
+                "plan_query",
+                "compile_query",
+                "validate_query",
+                "check_query",
+                "inspect_table_schema",
+            }.isdisjoint(node_names)
+        )
+
     def test_returns_toolkit_raw_result_string(self) -> None:
         model = FakeQueryModel([_plan()])
         tools = FakeSQLTools(["[('房源A', 2000)]"])
@@ -134,6 +203,10 @@ class DatabaseQueryGraphTests(unittest.TestCase):
             }
         )
 
+        self.assertEqual(
+            set(result),
+            {"query_status", "query_result", "query_error"},
+        )
         self.assertEqual(result["query_status"], "success")
         self.assertEqual(result["query_result"], "[('房源A', 2000)]")
         self.assertEqual(result["query_error"], "")
@@ -151,7 +224,8 @@ class DatabaseQueryGraphTests(unittest.TestCase):
             sql_tools_factory=lambda _model: tools,
         )
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {
                 "query_request": "查询不存在的房源",
                 "table_name": "house",
@@ -159,6 +233,7 @@ class DatabaseQueryGraphTests(unittest.TestCase):
         )
 
         self.assertEqual(result["query_status"], "empty")
+        self.assertEqual(result["query_attempt_status"], "success")
         self.assertEqual(result["query_attempt_count"], 1)
         self.assertEqual(len(tools.executed_queries), 1)
 
@@ -171,7 +246,8 @@ class DatabaseQueryGraphTests(unittest.TestCase):
             sql_tools_factory=lambda _model: tools,
         )
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {
                 "query_request": "查询房源",
                 "table_name": "house",
@@ -179,9 +255,62 @@ class DatabaseQueryGraphTests(unittest.TestCase):
         )
 
         self.assertEqual(result["query_status"], "failed")
+        self.assertEqual(result["query_attempt_status"], "failed")
         self.assertEqual(result["query_attempt_count"], 3)
         self.assertEqual(len(tools.checked_queries), 3)
         self.assertIn("checker unavailable", result["query_error"])
+
+    def test_checker_rewrite_is_fed_back_to_next_generation(self) -> None:
+        model = FakeQueryModel([_plan(), _plan()])
+        tools = RewritingOnceChecker(["[('房源A', 2000)]"])
+        graph = build_database_query_graph(
+            allowed_tables={"house"},
+            model_factory=lambda: model,
+            sql_tools_factory=lambda _model: tools,
+        )
+
+        result = self._run_with_internal_state(
+            graph,
+            {
+                "query_request": "查询房源",
+                "table_name": "house",
+            },
+        )
+
+        feedback = model.message_history[1][-1].content
+        self.assertEqual(result["query_status"], "success")
+        self.assertEqual(result["query_error"], "")
+        self.assertEqual(result["query_attempt_count"], 2)
+        self.assertEqual(tools.schema_tables, ["house", "house"])
+        self.assertEqual(len(tools.executed_queries), 1)
+        self.assertIn("上一次 SQL", feedback)
+        self.assertIn("检查器建议修改查询", feedback)
+        self.assertIn("monthly_price", feedback)
+
+    def test_failed_attempt_skips_remaining_steps_before_retry(self) -> None:
+        model = FakeQueryModel([])
+        tools = FailingSchemaInspector([])
+        graph = build_database_query_graph(
+            allowed_tables={"house"},
+            model_factory=lambda: model,
+            sql_tools_factory=lambda _model: tools,
+        )
+
+        result = self._run_with_internal_state(
+            graph,
+            {
+                "query_request": "查询房源",
+                "table_name": "house",
+            }
+        )
+
+        self.assertEqual(result["query_attempt_count"], 3)
+        self.assertEqual(result["query_attempt_status"], "failed")
+        self.assertEqual(tools.schema_tables, ["house", "house", "house"])
+        self.assertIsNone(model.messages)
+        self.assertEqual(tools.checked_queries, [])
+        self.assertEqual(tools.executed_queries, [])
+        self.assertIn("schema unavailable", result["query_error"])
 
     def test_runtime_cannot_expand_compile_time_table_allowlist(self) -> None:
         model = FakeQueryModel([_plan()])
@@ -192,7 +321,8 @@ class DatabaseQueryGraphTests(unittest.TestCase):
             sql_tools_factory=lambda _model: tools,
         )
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {
                 "query_request": "查询用户",
                 "table_name": "pg_user",
@@ -201,6 +331,7 @@ class DatabaseQueryGraphTests(unittest.TestCase):
         )
 
         self.assertEqual(result["query_status"], "failed")
+        self.assertEqual(result["query_attempt_status"], "failed")
         self.assertEqual(result["query_attempt_count"], 0)
         self.assertEqual(tools.schema_tables, [])
 

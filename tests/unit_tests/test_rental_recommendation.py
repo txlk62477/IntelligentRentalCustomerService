@@ -208,6 +208,37 @@ class RentalRecommendationGraphTests(unittest.TestCase):
             name="test_rental_recommendation",
         )
 
+    @staticmethod
+    def _run_with_internal_state(graph, input_state, config=None) -> dict:
+        """运行推荐图并返回 values 流中的最终完整内部状态。"""
+
+        states = list(
+            graph.stream(
+                input_state,
+                config,
+                stream_mode="values",
+            )
+        )
+        if not states:
+            raise AssertionError("推荐图没有产生状态快照")
+        return states[-1]
+
+    def test_graph_exposes_small_public_schema(self) -> None:
+        model = FakeRentalModel([{}])
+        graph = self._graph(model, FakeHouseSQLTools([]))
+
+        input_properties = graph.get_input_jsonschema()["properties"]
+        output_properties = graph.get_output_jsonschema()["properties"]
+
+        self.assertEqual(
+            set(input_properties),
+            {"messages", "user_id", "user_preferences"},
+        )
+        self.assertEqual(
+            set(output_properties),
+            {"messages", "recommendation_status"},
+        )
+
     def test_complete_request_queries_database_and_generates_answer(self) -> None:
         model = FakeRentalModel(
             [
@@ -222,7 +253,8 @@ class RentalRecommendationGraphTests(unittest.TestCase):
         tools = FakeHouseSQLTools([_result_row()])
         graph = self._graph(model, tools)
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {
                 "messages": [
                     HumanMessage(content="推荐合肥北城1500到3000元的房子")
@@ -242,7 +274,7 @@ class RentalRecommendationGraphTests(unittest.TestCase):
             ["function_calling", "function_calling"],
         )
 
-    def test_empty_query_ends_without_relaxation_or_fallback_answer(self) -> None:
+    def test_empty_query_returns_clear_no_matching_houses_answer(self) -> None:
         model = FakeRentalModel(
             [
                 {
@@ -258,7 +290,8 @@ class RentalRecommendationGraphTests(unittest.TestCase):
         tools = FakeHouseSQLTools([""])
         graph = self._graph(model, tools)
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {
                 "messages": [HumanMessage(content="按这些条件推荐租房")],
                 "user_preferences": {},
@@ -267,8 +300,16 @@ class RentalRecommendationGraphTests(unittest.TestCase):
 
         self.assertEqual(result["query_status"], "empty")
         self.assertEqual(len(tools.executed_queries), 1)
-        self.assertEqual(len(result["messages"]), 1)
-        self.assertIsInstance(result["messages"][0], HumanMessage)
+        self.assertEqual(result["recommendation_status"], "no_match")
+        self.assertIsInstance(result["messages"][-1], AIMessage)
+        self.assertEqual(
+            result["messages"][-1].content,
+            (
+                "没有找到符合以下条件的房源：合肥 · 北城 · "
+                "预算 1500–3000 元/月 · 两室一厅 · 整租。"
+                "您可以调整区域或预算后再试。"
+            ),
+        )
 
     def test_complete_preferences_interrupt_for_confirmation(self) -> None:
         model = FakeRentalModel([{}])
@@ -299,7 +340,6 @@ class RentalRecommendationGraphTests(unittest.TestCase):
 
         result = graph.invoke(Command(resume="确认"), config)
         self.assertEqual(result["recommendation_status"], "complete")
-        self.assertEqual(result["preference_confirmation_status"], "confirmed")
 
     def test_rejected_preferences_are_cleared_and_recollected(self) -> None:
         model = FakeRentalModel(
@@ -336,10 +376,7 @@ class RentalRecommendationGraphTests(unittest.TestCase):
             config,
         )
 
-        self.assertEqual(result["city"], "成都")
-        self.assertEqual(result["budget_min"], 2000)
-        self.assertEqual(result["budget_max"], 3500)
-        self.assertEqual(result["preference_confirmation_status"], "corrected")
+        self.assertEqual(result["recommendation_status"], "complete")
         self.assertIn("'成都'", tools.executed_queries[0])
 
     def test_partial_preferences_share_one_collection_interrupt(self) -> None:
@@ -384,7 +421,7 @@ class RentalRecommendationGraphTests(unittest.TestCase):
                 "information_collection",
                 "prepare_house_query_request",
                 "database_query",
-                "generate_recommendations",
+                "respond_to_query_result",
             }
             <= nodes
         )
@@ -397,7 +434,8 @@ class RentalRecommendationGraphTests(unittest.TestCase):
         tools = FailingCheckSQLTools()
         graph = self._graph(model, tools)
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {
                 "messages": [HumanMessage(content="推荐合肥1500到3000元的房子")],
                 "user_preferences": {},
@@ -405,10 +443,13 @@ class RentalRecommendationGraphTests(unittest.TestCase):
         )
 
         self.assertEqual(len(tools.checked_queries), 3)
-        self.assertEqual(result["query_attempt_count"], 3)
         self.assertEqual(result["query_status"], "failed")
-        self.assertEqual(len(result["messages"]), 1)
-        self.assertIsInstance(result["messages"][0], HumanMessage)
+        self.assertEqual(result["recommendation_status"], "failed")
+        self.assertIsInstance(result["messages"][-1], AIMessage)
+        self.assertEqual(
+            result["messages"][-1].content,
+            "房源查询暂时失败，请稍后重试。",
+        )
 
 
 if __name__ == "__main__":

@@ -16,7 +16,11 @@ from agent.graph.information_collection import (
 from agent.node.preferences import load_preferences
 from agent.node.rental_recommendation import RentalRecommendationNodes
 from agent.state.information_collection import RecommendInformation
-from agent.state.rental_recommendation import RentalRecommendationState
+from agent.state.rental_recommendation import (
+    RentalRecommendationInput,
+    RentalRecommendationOutput,
+    RentalRecommendationState,
+)
 
 
 def build_rental_recommendation_graph(
@@ -44,7 +48,13 @@ def build_rental_recommendation_graph(
         name=f"{name}_database_query",
     )
 
-    builder = StateGraph(RentalRecommendationState)
+    # 外部接口只接收对话、身份和已加载偏好，只返回消息与推荐业务状态；
+    # 信息收集、SQL 和重试字段保留在子图内部状态中。
+    builder = StateGraph(
+        RentalRecommendationState,
+        input_schema=RentalRecommendationInput,
+        output_schema=RentalRecommendationOutput,
+    )
     if include_preference_loading:
         builder.add_node("load_preferences", load_preferences)
     builder.add_node(
@@ -66,7 +76,10 @@ def build_rental_recommendation_graph(
         nodes.prepare_house_query_request,
     )
     builder.add_node("database_query", database_query_subgraph)
-    builder.add_node("generate_recommendations", nodes.generate_recommendations)
+    builder.add_node(
+        "respond_to_query_result",
+        nodes.respond_to_query_result,
+    )
 
     first_node = "load_preferences" if include_preference_loading else "extract_current_requirements"
     builder.add_edge(START, first_node)
@@ -92,15 +105,8 @@ def build_rental_recommendation_graph(
     )
     builder.add_edge("collection_incomplete_answer", END)
     builder.add_edge("prepare_house_query_request", "database_query")
-    builder.add_conditional_edges(
-        "database_query",
-        _route_after_database_query,
-        {
-            "answer": "generate_recommendations",
-            "end": END,
-        },
-    )
-    builder.add_edge("generate_recommendations", END)
+    builder.add_edge("database_query", "respond_to_query_result")
+    builder.add_edge("respond_to_query_result", END)
     return builder.compile(name=name, store=store)
 
 
@@ -114,12 +120,6 @@ def _route_after_collection(
     state: RentalRecommendationState,
 ) -> Literal["query", "incomplete"]:
     return "query" if state.get("collection_status") == "complete" else "incomplete"
-
-
-def _route_after_database_query(
-    state: RentalRecommendationState,
-) -> Literal["answer", "end"]:
-    return "answer" if state.get("query_status") == "success" else "end"
 
 
 # 独立Studio图自行读取偏好；嵌入客服主图时使用不重复读取的构建函数。

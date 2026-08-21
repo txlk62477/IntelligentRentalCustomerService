@@ -156,14 +156,33 @@
   .ai-message pre code { background: transparent; padding: 0; }
   .ai-message blockquote { border-left: 4px solid #2575fc; padding-left: 12px; color: #666; margin-left: 0; margin-bottom: .6em; }
 
-  .typing-dots { display: inline-flex; gap: 5px; padding: 4px 2px; }
-  .typing-dots span {
-    width: 9px; height: 9px; border-radius: 50%; background: #a0aec0;
-    animation: typing 1.4s infinite both;
+  .progress-card {
+    align-self: flex-start; width: min(85%, 420px); padding: 0;
+    background: #f4f7ff; border: 1px solid #dbe5ff; border-radius: 14px;
+    color: #53627a; font-size: .88rem;
   }
-  .typing-dots span:nth-child(2) { animation-delay: .2s; }
-  .typing-dots span:nth-child(3) { animation-delay: .4s; }
-  @keyframes typing { 0%,60%,100% { transform: translateY(0); } 30% { transform: translateY(-5px); } }
+  .progress-card summary {
+    cursor: pointer; padding: 11px 14px; font-weight: 600; color: #365b9d;
+    list-style-position: inside; user-select: none;
+  }
+  .progress-card[open] summary { border-bottom: 1px solid #dbe5ff; }
+  .progress-steps { margin: 0; padding: 10px 18px 12px 34px; }
+  .progress-steps li { margin: 8px 0 10px; line-height: 1.4; }
+  .progress-steps li::marker { color: #5b7cfa; }
+  .progress-step-title { display: block; color: #435577; font-weight: 600; }
+  .progress-step-detail {
+    display: block; margin-top: 2px; color: #7b879d; font-size: .82rem;
+    line-height: 1.45; word-break: break-word;
+  }
+  .progress-step[data-status="running"] .progress-step-title::after {
+    content: ' · 处理中'; color: #5275db; font-size: .76rem; font-weight: 500;
+  }
+  .streaming-answer::after {
+    content: ''; display: inline-block; width: 7px; height: 1em;
+    margin-left: 3px; vertical-align: -2px; background: #2575fc;
+    animation: cursorBlink .8s step-end infinite;
+  }
+  @keyframes cursorBlink { 50% { opacity: 0; } }
 
   .chat-input-area {
     border-top: 1px solid #e9ecef; padding: 14px 16px;
@@ -306,22 +325,74 @@
     chatMessages.scrollTop = chatMessages.scrollHeight;
     return el;
   }
-  function addTyping() {
-    const el = document.createElement('div');
-    el.className = 'message ai-message';
-    el.innerHTML = '<div class="typing-dots"><span></span><span></span><span></span></div>';
-    chatMessages.appendChild(el);
+  function addProgressPanel() {
+    const panel = document.createElement('details');
+    panel.className = 'message progress-card';
+    panel.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = '正在处理您的问题…';
+    const steps = document.createElement('ol');
+    steps.className = 'progress-steps';
+    panel.appendChild(summary);
+    panel.appendChild(steps);
+    chatMessages.appendChild(panel);
     chatMessages.scrollTop = chatMessages.scrollHeight;
-    return el;
+    return { panel: panel, summary: summary, steps: steps, items: new Map() };
+  }
+  function updateProgressStep(progress, event) {
+    const stepId = event.step_id || event.title || event.text;
+    if (!stepId) return;
+    let item = progress.items.get(stepId);
+    if (!item) {
+      item = document.createElement('li');
+      item.className = 'progress-step';
+      const title = document.createElement('strong');
+      title.className = 'progress-step-title';
+      const detail = document.createElement('span');
+      detail.className = 'progress-step-detail';
+      item.appendChild(title);
+      item.appendChild(detail);
+      progress.steps.appendChild(item);
+      progress.items.set(stepId, item);
+    }
+    item.dataset.status = event.status || 'running';
+    item.querySelector('.progress-step-title').textContent = event.title || event.text;
+    item.querySelector('.progress-step-detail').textContent = event.detail || '';
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+  }
+  function finishProgress(progress) {
+    progress.summary.textContent = '已完成处理';
+    progress.panel.open = false;
   }
 
-  /* ---------- 发送：所有协议细节都在后端 web/app.py，这里只发一条消息 ---------- */
+  async function readNdjson(response, onEvent) {
+    if (!response.body) throw new Error('浏览器不支持流式响应');
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    while (true) {
+      const part = await reader.read();
+      buffer += decoder.decode(part.value || new Uint8Array(), { stream: !part.done });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      lines.forEach(function (line) {
+        if (line.trim()) onEvent(JSON.parse(line));
+      });
+      if (part.done) break;
+    }
+    if (buffer.trim()) onEvent(JSON.parse(buffer));
+  }
+
+  /* ---------- 发送：读取后端统一的 NDJSON 聊天事件流 ---------- */
   async function sendMessage() {
     const text = chatInput.value.trim();
     if (!text || busy) return;
     chatInput.value = '';
     addMessage('user', text);
-    const typing = addTyping();
+    const progress = addProgressPanel();
+    let answer = null;
+    let answerText = '';
+    let finished = false;
     busy = true;
     sendBtn.disabled = true;
     chatInput.disabled = true;
@@ -331,25 +402,65 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, thread_id: threadId }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
-      threadId = data.thread_id;
-      let replyText = data.reply;
-      if (!replyText) {
-        // 双保险：正常情况下后端已保证回复非空，这里兜底避免空气泡
-        replyText = data.interrupted ? '正在等待您补充信息，请直接回复。' : '（无回复）';
+      if (!res.ok) {
+        let errorText = 'HTTP ' + res.status;
+        try { errorText = (await res.json()).error || errorText; } catch (_) {}
+        throw new Error(errorText);
       }
-      addMessage('ai', renderMarkdown(replyText), true);
+      await readNdjson(res, function (event) {
+        if (event.type === 'thread') {
+          threadId = event.thread_id;
+          return;
+        }
+        if (event.type === 'progress') {
+          updateProgressStep(progress, event);
+          return;
+        }
+        if (event.type === 'token') {
+          if (!answer) {
+            finishProgress(progress);
+            answer = addMessage('ai', '', false);
+            answer.classList.add('streaming-answer');
+          }
+          answerText += event.text || '';
+          answer.textContent = answerText;
+          chatMessages.scrollTop = chatMessages.scrollHeight;
+          return;
+        }
+        if (event.type === 'interrupt') {
+          finishProgress(progress);
+          if (!answer) answer = addMessage('ai', '', false);
+          answerText = event.text || '正在等待您补充信息，请直接回复。';
+          answer.textContent = answerText;
+          return;
+        }
+        if (event.type === 'error') {
+          throw new Error(event.message || '聊天流执行失败');
+        }
+        if (event.type === 'done') finished = true;
+      });
+      if (!finished) throw new Error('服务端流式响应意外结束');
+      finishProgress(progress);
+      if (answer) {
+        answer.classList.remove('streaming-answer');
+        answer.innerHTML = renderMarkdown(answerText);
+      }
     } catch (err) {
-      addMessage('ai',
-        '⚠️ 连接客服失败：' + err.message +
-        '\n\n请确认已启动 AI 大脑：\ncd 项目目录 && source .venv/bin/activate && langgraph dev',
-        false);
+      finishProgress(progress);
+      if (answer) answer.classList.remove('streaming-answer');
+      const errorMessage = '⚠️ 连接客服失败：' + err.message +
+        '\n\n请确认已启动 AI 大脑：\ncd 项目目录 && source .venv/bin/activate && langgraph dev';
+      if (answer && !answerText) {
+        answer.classList.add('error');
+        answer.textContent = errorMessage;
+      } else {
+        const errorEl = addMessage('ai', errorMessage, false);
+        errorEl.classList.add('error');
+      }
     } finally {
       busy = false;
       sendBtn.disabled = false;
       chatInput.disabled = false;
-      typing.remove();
       chatInput.focus();
     }
   }

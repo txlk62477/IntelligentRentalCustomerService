@@ -84,9 +84,7 @@ class GeneralQANodes:
         if fixed_route == "direct":
             return {
                 "qa_route": "direct",
-                "need_search": False,
                 "search_query": "",
-                "query": "",
                 "routing_reason": "固定规则判断该任务不需要联网",
                 "routing_error": "",
                 "requires_fresh_data": False,
@@ -137,9 +135,7 @@ class GeneralQANodes:
             query = question if need_search else ""
             return {
                 "qa_route": "search" if need_search else "direct",
-                "need_search": need_search,
                 "search_query": query,
-                "query": query,
                 "routing_reason": (
                     "路由模型不可用，按固定实时/联网规则继续搜索"
                     if need_search
@@ -154,9 +150,7 @@ class GeneralQANodes:
         query = (decision.search_query or question).strip() if need_search else ""
         return {
             "qa_route": "search" if need_search else "direct",
-            "need_search": need_search,
             "search_query": query,
-            "query": query,
             "routing_reason": decision.reason,
             "routing_error": "",
             "requires_fresh_data": (

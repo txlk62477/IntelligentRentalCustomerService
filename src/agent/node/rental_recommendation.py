@@ -67,12 +67,6 @@ class RentalRecommendationNodes:
                 "query_request": "",
                 "table_name": "house",
                 "max_rows": MAX_RECOMMENDATIONS,
-                "database_schema": "",
-                "query_plan": {},
-                "sql_query": "",
-                "checked_sql_query": "",
-                "query_attempt_count": 0,
-                "max_query_attempts": 3,
                 "query_status": "pending",
                 "query_result": "",
                 "query_error": "",
@@ -263,11 +257,35 @@ class RentalRecommendationNodes:
             "recommendation_status": "querying",
         }
 
-    def generate_recommendations(
+    def respond_to_query_result(
         self,
         state: RentalRecommendationState,
     ) -> dict[str, Any]:
-        """只根据真实数据库结果生成最多五套综合推荐。"""
+        """根据查询状态生成成功、无匹配或失败三类最终回复。"""
+
+        query_status = state.get("query_status")
+        if query_status == "empty":
+            conditions = _format_no_match_requirements(state)
+            return {
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"没有找到符合以下条件的房源：{conditions}。"
+                            "您可以调整区域或预算后再试。"
+                        )
+                    )
+                ],
+                "recommendation_status": "no_match",
+            }
+
+        if query_status != "success":
+            # 未知状态也按失败处理，避免误用空结果生成或编造推荐。
+            return {
+                "messages": [
+                    AIMessage(content="房源查询暂时失败，请稍后重试。")
+                ],
+                "recommendation_status": "failed",
+            }
 
         try:
             response = self._model_factory().invoke(
@@ -337,6 +355,44 @@ def _format_requirements(state: Mapping[str, Any]) -> str:
     return "；".join(parts)
 
 
+def _format_no_match_requirements(state: Mapping[str, Any]) -> str:
+    """把无匹配时的已确认条件格式化为用户可读摘要。"""
+
+    parts: list[str] = []
+    city = state.get("city")
+    districts = state.get("districts") or []
+    budget_min = state.get("budget_min")
+    budget_max = state.get("budget_max")
+    room_types = state.get("room_types") or []
+    rental_mode = state.get("rental_mode")
+
+    if not is_missing(city):
+        parts.append(str(city))
+    if districts:
+        parts.append("、".join(str(item) for item in districts))
+    if not is_missing(budget_min) and not is_missing(budget_max):
+        parts.append(
+            f"预算 {_format_money(budget_min)}–{_format_money(budget_max)} 元/月"
+        )
+    if room_types:
+        parts.append("、".join(str(item) for item in room_types))
+    if rental_mode:
+        parts.append(
+            {"whole_rent": "整租", "share_rent": "合租"}.get(
+                str(rental_mode), str(rental_mode)
+            )
+        )
+    return " · ".join(parts) or "当前筛选条件"
+
+
+def _format_money(value: Any) -> str:
+    """价格去掉无意义的小数 .0。"""
+
+    if isinstance(value, (int, float)):
+        return f"{value:g}"
+    return str(value)
+
+
 def _latest_human_text(messages: Sequence[BaseMessage]) -> str:
     for message in reversed(messages):
         if isinstance(message, HumanMessage) and isinstance(message.content, str):
@@ -354,4 +410,3 @@ def _answer_to_text(answer: Any) -> str:
 def _is_confirmation(answer: str) -> bool:
     normalized = re.sub(r"[\s，。！？,.!?]", "", answer).lower()
     return normalized in _CONFIRMATIONS
-

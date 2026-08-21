@@ -19,7 +19,12 @@ from agent.node.preferences import (
     load_preferences,
     save_preferences,
 )
-from agent.state.customer_service import CustomerIntent, CustomerServiceState
+from agent.state.customer_service import (
+    CustomerIntent,
+    CustomerServiceInput,
+    CustomerServiceOutput,
+    CustomerServiceState,
+)
 
 
 def build_customer_service_graph(
@@ -59,7 +64,13 @@ def build_customer_service_graph(
         name=f"{name}_order_history",
     )
 
-    builder = StateGraph(CustomerServiceState)
+    # 主图公共接口只接收和返回消息；身份通过 configurable 传入，路由、上下文、
+    # 偏好和业务过程字段全部保留在内部状态与 checkpoint 中。
+    builder = StateGraph(
+        CustomerServiceState,
+        input_schema=CustomerServiceInput,
+        output_schema=CustomerServiceOutput,
+    )
     builder.add_node("load_preferences", load_preferences)
     builder.add_node("prepare_routing_context", nodes.prepare_routing_context)
     builder.add_node("identify_intent", nodes.identify_intent)

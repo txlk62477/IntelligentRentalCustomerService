@@ -15,6 +15,28 @@ from agent.node.web_search import WebPageProcessingNodes
 
 class OllamaVisionClientTests(unittest.TestCase):
     @patch("agent.common.vision.httpx.post")
+    def test_warm_up_loads_model_and_refreshes_keep_alive(self, post: Mock) -> None:
+        response = Mock()
+        response.raise_for_status.return_value = None
+        post.return_value = response
+        client = OllamaVisionClient(
+            base_url="http://ollama.test:11434",
+            model="qwen3-vl:4b-instruct",
+        )
+
+        client.warm_up()
+
+        post.assert_called_once_with(
+            "http://ollama.test:11434/api/generate",
+            json={
+                "model": "qwen3-vl:4b-instruct",
+                "stream": False,
+                "keep_alive": "10m",
+            },
+            timeout=120.0,
+        )
+
+    @patch("agent.common.vision.httpx.post")
     def test_sends_base64_image_and_parses_structured_evidence(self, post: Mock) -> None:
         evidence = VisionEvidence(
             relevant=True,

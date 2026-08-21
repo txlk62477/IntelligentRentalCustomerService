@@ -300,7 +300,6 @@ class RentalBookingGraphTests(unittest.TestCase):
 
         result = graph.invoke(_booking_input())
 
-        self.assertEqual(result["query_attempt_count"], 3)
         self.assertEqual(result["query_status"], "failed")
         self.assertEqual(result["booking_status"], "failed")
         self.assertIn("该房源不存在", result["messages"][-1].content)

@@ -7,15 +7,17 @@ from langgraph.types import Send
 
 from agent.node.web_search import (
     WebPageProcessingNodes,
+    build_search_web_node,
     build_webpage_processing_nodes,
     finalize_webpages,
     generate_answer,
-    search_web,
 )
 from agent.state.web_search import (
     WebPageInput,
     WebPageOutput,
     WebPageState,
+    WebSearchInput,
+    WebSearchOutput,
     WebSearchState,
 )
 
@@ -73,12 +75,21 @@ def build_web_search_graph(
 ):
     """构建 AnySearch、并行网页视觉处理和 DeepSeek 组成的联网搜索图。"""
 
+    resolved_page_nodes = page_nodes or build_webpage_processing_nodes()
     webpage_subgraph = build_webpage_processing_graph(
-        nodes=page_nodes,
+        nodes=resolved_page_nodes,
         name=f"{name}_process_webpage"
     )
-    builder = StateGraph(WebSearchState)
-    builder.add_node("anysearch_search", search_web)
+    # 对外只接收消息，只返回消息和失败原因；搜索证据等字段留在子图内部。
+    builder = StateGraph(
+        WebSearchState,
+        input_schema=WebSearchInput,
+        output_schema=WebSearchOutput,
+    )
+    builder.add_node(
+        "anysearch_search",
+        build_search_web_node(resolved_page_nodes),
+    )
     builder.add_node("process_webpage", webpage_subgraph)
     builder.add_node("finalize_webpages", finalize_webpages)
     builder.add_node("generate_answer", generate_answer)

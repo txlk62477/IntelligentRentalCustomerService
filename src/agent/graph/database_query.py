@@ -8,7 +8,11 @@ from langgraph.graph import END, START, StateGraph
 from agent.common.database import SQLTools
 from agent.common.llm import build_chat_model
 from agent.node.database_query import DatabaseQueryNodes
-from agent.state.database_query import DatabaseQueryState
+from agent.state.database_query import (
+    DatabaseQueryInput,
+    DatabaseQueryOutput,
+    DatabaseQueryState,
+)
 
 
 def build_database_query_graph(
@@ -25,14 +29,17 @@ def build_database_query_graph(
         model_factory=model_factory,
         sql_tools_factory=sql_tools_factory,
     )
-    builder = StateGraph(DatabaseQueryState)
+    # 调用方只需要提供查询请求并接收查询结果；Schema、SQL 和重试状态
+    # 全部封装在数据库查询子图内部。
+    builder = StateGraph(
+        DatabaseQueryState,
+        input_schema=DatabaseQueryInput,
+        output_schema=DatabaseQueryOutput,
+    )
     builder.add_node("initialize_query", nodes.initialize_query)
     builder.add_node("begin_attempt", nodes.begin_attempt)
-    builder.add_node("inspect_table_schema", nodes.inspect_table_schema)
-    builder.add_node("plan_query", nodes.plan_query)
-    builder.add_node("compile_query", nodes.compile_query)
-    builder.add_node("validate_query", nodes.validate_query)
-    builder.add_node("check_query", nodes.check_query)
+    builder.add_node("generate_sql", nodes.generate_sql)
+    builder.add_node("check_sql", nodes.check_sql)
     builder.add_node("execute_query", nodes.execute_query)
 
     builder.add_edge(START, "initialize_query")
@@ -44,34 +51,22 @@ def build_database_query_graph(
     builder.add_conditional_edges(
         "begin_attempt",
         _route_after_begin_attempt,
-        {"query": "inspect_table_schema", "end": END},
+        {"query": "generate_sql", "end": END},
     )
-    _add_retryable_edge(builder, "inspect_table_schema", "plan_query")
-    _add_retryable_edge(builder, "plan_query", "compile_query")
-    _add_retryable_edge(builder, "compile_query", "validate_query")
-    _add_retryable_edge(builder, "validate_query", "check_query")
-    _add_retryable_edge(builder, "check_query", "execute_query")
+    # generate_sql 失败时 check_sql 保持空操作，并由检查节点的条件边重试；
+    # 检查通过后才允许进入真正的数据库执行节点。
+    builder.add_edge("generate_sql", "check_sql")
+    builder.add_conditional_edges(
+        "check_sql",
+        _route_after_check,
+        {"retry": "begin_attempt", "execute": "execute_query"},
+    )
     builder.add_conditional_edges(
         "execute_query",
         _route_after_execution,
         {"retry": "begin_attempt", "end": END},
     )
     return builder.compile(name=name)
-
-
-def _add_retryable_edge(
-    builder: StateGraph,
-    source: str,
-    success_target: str,
-) -> None:
-    builder.add_conditional_edges(
-        source,
-        _route_after_step,
-        {
-            "continue": success_target,
-            "retry": "begin_attempt",
-        },
-    )
 
 
 def _route_after_initialization(
@@ -88,20 +83,24 @@ def _route_after_begin_attempt(
     return "end" if state.get("query_status") == "failed" else "query"
 
 
-def _route_after_step(
-    state: DatabaseQueryState,
-) -> Literal["continue", "retry"]:
-    if not state.get("query_error"):
-        return "continue"
-    return "retry"
-
-
 def _route_after_execution(
     state: DatabaseQueryState,
 ) -> Literal["retry", "end"]:
-    if state.get("query_error"):
-        return "retry"
-    return "end"
+    return (
+        "retry"
+        if state.get("query_attempt_status") == "failed"
+        else "end"
+    )
+
+
+def _route_after_check(
+    state: DatabaseQueryState,
+) -> Literal["retry", "execute"]:
+    return (
+        "retry"
+        if state.get("query_attempt_status") == "failed"
+        else "execute"
+    )
 
 
 # Studio 独立图第一版只开放 house；其他业务通过构建函数固定自己的表白名单。

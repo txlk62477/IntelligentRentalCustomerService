@@ -6,9 +6,9 @@ from typing import Any, Literal
 from langgraph.graph import END, START, StateGraph
 
 from agent.common.llm import build_chat_model
-from agent.graph.context_management import build_context_management_graph
+from agent.node.context import build_context_nodes
 from agent.node.general_qa import GeneralQANodes
-from agent.state.general_qa import GeneralQAState
+from agent.state.general_qa import GeneralQAInput, GeneralQAOutput, GeneralQAState
 from agent.graph.web_search import build_web_search_graph
 
 
@@ -20,13 +20,16 @@ def build_general_qa_graph(
     """构建可单独调试、也可嵌入客服主图的常规问答子图。"""
 
     nodes = GeneralQANodes(model_factory=model_factory)
-    context_subgraph = build_context_management_graph(
-        name=f"{name}_context_management"
-    )
+    context_nodes = build_context_nodes()
     web_search_subgraph = build_web_search_graph(name=f"{name}_web_search")
 
-    builder = StateGraph(GeneralQAState)
-    builder.add_node("context_management", context_subgraph)
+    # 输入、输出Schema只约束子图的公共接口，内部仍使用完整GeneralQAState。
+    builder = StateGraph(
+        GeneralQAState,
+        input_schema=GeneralQAInput,
+        output_schema=GeneralQAOutput,
+    )
+    builder.add_node("prepare_context", context_nodes.prepare_context)
     builder.add_node("decide_search", nodes.decide_search)
     builder.add_node("generate_direct_answer", nodes.generate_direct_answer)
     builder.add_node("web_search", web_search_subgraph)
@@ -36,8 +39,8 @@ def build_general_qa_graph(
     )
 
     # 每轮只在入口处理一次上下文，后续 LLM 节点按需读取 context_messages。
-    builder.add_edge(START, "context_management")
-    builder.add_edge("context_management", "decide_search")
+    builder.add_edge(START, "prepare_context")
+    builder.add_edge("prepare_context", "decide_search")
     builder.add_conditional_edges(
         "decide_search",
         _route_after_decision,

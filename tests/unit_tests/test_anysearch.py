@@ -86,6 +86,15 @@ class BrowserReaderTests(unittest.TestCase):
 
 
 class WebSearchSubgraphTests(unittest.TestCase):
+    def test_formal_subgraph_exposes_minimal_public_schema(self) -> None:
+        """正式子图只公开消息输入以及消息、错误输出。"""
+
+        input_properties = web_search_graph.get_input_jsonschema()["properties"]
+        output_properties = web_search_graph.get_output_jsonschema()["properties"]
+
+        self.assertEqual(set(input_properties), {"messages", "search_query"})
+        self.assertEqual(set(output_properties), {"messages", "search_error"})
+
     def test_formal_subgraph_contains_complete_search_pipeline(self) -> None:
         """正式子图应包含搜索、单网页子图、聚合和答案生成。"""
 
@@ -164,23 +173,10 @@ class WebSearchSubgraphTests(unittest.TestCase):
             )
 
         self.assertEqual(result["messages"][-1].content, "综合答案。[1]")
-        self.assertEqual(
-            [item["rank"] for item in result["browser_results"]],
-            [1, 2],
-        )
+        self.assertNotIn("browser_results", result)
+        self.assertNotIn("search_results", result)
+        self.assertNotIn("page_results", result)
         self.assertEqual(vision_client.analyze_webpage.call_count, 2)
-        self.assertTrue(
-            all(
-                item["vision_status"] == "success"
-                for item in result["browser_results"]
-            )
-        )
-        self.assertTrue(
-            all(
-                "screenshot_base64" not in item
-                for item in result["browser_results"]
-            )
-        )
         model_input = model.invoke.call_args.args[0][1].content
         self.assertIn("网页正文1", model_input)
         self.assertIn("vision_description", model_input)
@@ -245,12 +241,76 @@ class WebSearchSubgraphTests(unittest.TestCase):
                         HumanMessage(content="北京现在几点了？"),
                     ],
                     "query": "现在几点了？",
-                }
+                },
+                vision_warmup=lambda: None,
             )
 
         self.assertEqual(result["query"], "北京现在几点了？")
         self.assertEqual(result["search_error"], "")
         search_tool.invoke.assert_called_once_with({"query": "北京现在几点了？"})
+
+    def test_formal_search_prefers_planned_search_query(self) -> None:
+        """主图传入补全后的搜索词时，不应退回省略的最新用户消息。"""
+
+        search_tool = Mock()
+        search_tool.invoke.return_value = "[]"
+
+        with patch.object(web_search_nodes, "anysearch_web_search", search_tool):
+            result = web_search_nodes.search_web(
+                {
+                    "messages": [HumanMessage(content="那后天呢？")],
+                    "search_query": "上海后天天气",
+                },
+                vision_warmup=lambda: None,
+            )
+
+        self.assertEqual(result["query"], "上海后天天气")
+        search_tool.invoke.assert_called_once_with({"query": "上海后天天气"})
+
+    def test_vision_warmup_failure_stops_before_anysearch(self) -> None:
+        """视觉模型无法预热时不应继续调用 AnySearch。"""
+
+        search_tool = Mock()
+
+        def reject_warmup() -> None:
+            raise RuntimeError("视觉模型预热失败")
+
+        with patch.object(web_search_nodes, "anysearch_web_search", search_tool):
+            result = web_search_nodes.search_web(
+                {"messages": [HumanMessage(content="查询最新天气")]},
+                vision_warmup=reject_warmup,
+            )
+
+        self.assertIn("视觉模型不可用", result["search_error"])
+        self.assertEqual(result["search_results"], [])
+        search_tool.invoke.assert_not_called()
+
+    def test_vision_warmup_failure_ends_web_search_graph(self) -> None:
+        """预检失败应让联网子图直接输出错误，不进入页面处理。"""
+
+        vision_client = Mock()
+        vision_client.warm_up.side_effect = RuntimeError(
+            "视觉模型预热失败"
+        )
+        page_reader = Mock()
+        page_nodes = WebPageProcessingNodes(
+            page_reader=page_reader,
+            vision_factory=lambda: vision_client,
+        )
+        graph = build_web_search_graph(
+            page_nodes=page_nodes,
+            name="test_vision_warmup_failure",
+        )
+        search_tool = Mock()
+
+        with patch.object(web_search_nodes, "anysearch_web_search", search_tool):
+            result = graph.invoke(
+                {"messages": [HumanMessage(content="查询最新天气")]}
+            )
+
+        self.assertIn("视觉模型不可用", result["search_error"])
+        search_tool.invoke.assert_not_called()
+        page_reader.assert_not_called()
 
     def test_all_browser_reads_failed_sets_search_error(self) -> None:
         """所有文本、JSON和视觉证据都失败时，应交给父图安全降级。"""

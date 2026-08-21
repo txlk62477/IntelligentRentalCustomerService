@@ -35,10 +35,8 @@ langgraph dev
 默认服务地址为 `http://127.0.0.1:2024`。命令启动后会输出 Studio 地址。
 
 - `information_collection`：租房推荐信息收集图；
-- `context_management`：最近消息窗口、话题总结和向量召回图；
-- `general_qa`：上下文处理、联网判断、直接回答或联网回答的常规问答图；
+- `general_qa`：直接通过 `prepare_context` 节点完成上下文处理，再进行联网判断、直接回答或联网回答；
 - `web_search`：正式的联网搜索子图；
-- `save_preferences`：统一保存用户跨会话偏好的最小图；
 - `anysearch_test`：AnySearch 搜索、Playwright读取动态网页后，由DeepSeek生成答案的调试图。
 
 信息收集图只有在城市、最低预算和最高预算都收集完成时才返回
@@ -46,7 +44,7 @@ langgraph dev
 LLM 抽取仍缺少必要字段时返回 `collection_status=incomplete`，并在
 `missing_required_fields` 中说明缺少哪些字段。
 
-上下文管理图不会删除或覆盖原始 `messages`。它保留最近10条 Human/AI 消息，
+`prepare_context` 节点不会删除或覆盖原始 `messages`。它保留最近10条 Human/AI 消息，
 把更早且未处理的消息交给DeepSeek按动态话题总结，再使用Windows Ollama的
 `qwen3-embedding:0.6b`生成1024维向量并写入PostgreSQL pgvector。
 
@@ -149,7 +147,7 @@ PostgreSQL 表结构位于 `借鉴/sql/postgresql_schema.sql`。
 
 `save_preferences` 只保存业务子图明确写入 `preference_updates` 的字段，不调用
 LLM 猜测。当前支持城市、区域列表、预算范围、房型列表、整租/合租、通勤地点和
-最长通勤时间。Studio 最小输入示例：
+最长通勤时间。客服主图传给该节点的状态增量示例：
 
 ```json
 {
@@ -197,7 +195,6 @@ langgraph build --api-version 0.12.4 -t intelligent-customer-service:dev
 │   ├── common/                 # 公共配置、模型工厂、视觉客户端和 PostgreSQL 仓储
 │   ├── node/                   # 上下文、信息收集、联网搜索和偏好保存节点
 │   ├── state/                  # 公共状态与业务状态
-│   ├── context_management.py      # 独立上下文管理图编排
 │   ├── general_qa.py               # 常规问答子图编排
 │   ├── information_collection.py  # 信息收集子图编排
 │   ├── web_search.py              # 联网搜索子图编排

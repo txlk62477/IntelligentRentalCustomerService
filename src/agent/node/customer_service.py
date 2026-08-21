@@ -39,8 +39,8 @@ class CustomerServiceNodes:
     def prepare_routing_context(
         self,
         state: CustomerServiceState,
-    ) -> dict[str, list[BaseMessage]]:
-        """为主图路由保留最近五条Human/AI消息，不修改完整消息历史。"""
+    ) -> dict[str, Any]:
+        """记录业务流程起点，并为主图路由保留最近五条对话消息。"""
 
         conversation = [
             message
@@ -49,7 +49,20 @@ class CustomerServiceNodes:
             and isinstance(message.content, str)
             and message.content.strip()
         ]
-        return {"routing_messages": conversation[-ROUTING_MESSAGE_COUNT:]}
+        latest_human = next(
+            (
+                message
+                for message in reversed(conversation)
+                if isinstance(message, HumanMessage)
+            ),
+            None,
+        )
+        return {
+            "routing_messages": conversation[-ROUTING_MESSAGE_COUNT:],
+            "current_turn_start_message_id": (
+                latest_human.id if latest_human is not None else None
+            ),
+        }
 
     def identify_intent(
         self,

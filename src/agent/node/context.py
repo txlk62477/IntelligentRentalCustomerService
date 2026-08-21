@@ -154,6 +154,8 @@ class ContextNodes:
     ) -> dict[str, Any]:
         """构造本轮模型上下文；任何外部依赖失败都退化为最近消息。"""
 
+        # 阶段1：保留全部SystemMessage；Human/AI消息单独形成对话序列，
+        # 并截取最近窗口。原始messages不会在这个节点中被删除或覆盖。
         messages = list(state.get("messages", []))
         system_messages = [
             message for message in messages if isinstance(message, SystemMessage)
@@ -161,6 +163,8 @@ class ContextNodes:
         entries = _conversation_entries(messages)
         recent_entries = entries[-self._recent_message_count :]
         recent_messages = [entry.message for entry in recent_entries]
+
+        # 阶段2：记录本轮上下文处理过程，供Studio、LangSmith和降级排查使用。
         base_stats: dict[str, Any] = {
             "original_message_count": len(messages),
             "conversation_message_count": len(entries),
@@ -171,6 +175,8 @@ class ContextNodes:
             "errors": [],
         }
 
+        # 阶段3：确定话题记忆的用户和Thread范围，并延迟创建数据库仓储与LLM。
+        # 任一基础依赖不可用时，直接退化为SystemMessage加最近消息。
         try:
             user_id, thread_id = _resolve_scope(state, config)
             repository = self._repository_factory()
@@ -180,7 +186,8 @@ class ContextNodes:
                 system_messages, recent_messages, base_stats, error
             )
 
-        # 只处理已经移出最近窗口、且尚未写入任何话题摘要的消息。
+        # 阶段4：把已经移出最近窗口的旧消息增量归档为话题摘要。
+        # processed_message_ids用于排除已处理消息，避免每轮重复总结和写库。
         old_entries = entries[: -self._recent_message_count]
         if old_entries:
             try:
@@ -191,6 +198,7 @@ class ContextNodes:
                     entry for entry in old_entries if entry.key not in processed_ids
                 ]
                 if pending_entries:
+                    # 最近窗口开头两条只用于理解跨窗口的承接关系，不会标记为已归档。
                     stored_count = self._summarize_and_store(
                         model=model,
                         repository=repository,
@@ -205,6 +213,8 @@ class ContextNodes:
                     f"历史消息总结暂未保存：{type(error).__name__}: {error}"
                 )
 
+        # 阶段5：使用最近三条对话表达当前话题，先向量化，再从当前用户和Thread
+        # 的PostgreSQL话题记忆中召回最相似的候选摘要。
         query_text = _current_topic_text(entries)
         retrieval_mode = "vector"
         try:
@@ -221,6 +231,7 @@ class ContextNodes:
                 f"向量召回不可用：{type(error).__name__}: {error}"
             )
             try:
+                # 向量服务不可用时，退回按更新时间读取最近摘要。
                 candidates = repository.recent(
                     user_id=user_id,
                     thread_id=thread_id,
@@ -235,6 +246,9 @@ class ContextNodes:
                 )
 
         base_stats["candidate_summary_count"] = len(candidates)
+
+        # 阶段6：向量相似只负责粗召回，再由DeepSeek判断候选是否真正相关，
+        # 同时识别本轮active_topic，最多保留selected_top_k条摘要。
         try:
             selection = self._select_relevant_topics(
                 model=model,
@@ -255,6 +269,7 @@ class ContextNodes:
             if len(selected) >= self._selected_top_k:
                 break
 
+        # 重要事实独立于相关摘要读取，保证关键约束不会因相似度不足而丢失。
         try:
             important_facts = repository.important_facts(
                 user_id=user_id, thread_id=thread_id
@@ -265,6 +280,8 @@ class ContextNodes:
                 f"重要事实读取失败：{type(error).__name__}: {error}"
             )
 
+        # 阶段7：按“原始系统消息→重要事实→相关话题摘要→最近对话”组装
+        # 本轮专用context_messages。历史内容被标为参考信息，避免被当成系统指令。
         context_messages = list(system_messages)
         if important_facts:
             context_messages.append(
@@ -290,6 +307,7 @@ class ContextNodes:
             )
         context_messages.extend(recent_messages)
 
+        # 返回独立的上下文字段供后续LLM使用；完整messages继续由主图维护。
         base_stats.update(
             {
                 "retrieval_mode": retrieval_mode,

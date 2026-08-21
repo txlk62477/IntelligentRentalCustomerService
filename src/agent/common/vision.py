@@ -72,6 +72,25 @@ class OllamaVisionClient:
         if timeout <= 0:
             raise ValueError("OLLAMA_VISION_TIMEOUT 必须大于 0")
 
+    def warm_up(self) -> None:
+        """主动加载视觉模型，并刷新它在 Ollama 中的保活时间。"""
+
+        try:
+            response = httpx.post(
+                f"{self._base_url}/api/generate",
+                json={
+                    "model": self._model,
+                    "stream": False,
+                    "keep_alive": "10m",
+                },
+                timeout=self._timeout,
+            )
+            response.raise_for_status()
+        except httpx.HTTPError as error:
+            raise OllamaVisionError(
+                f"Ollama 视觉模型预热失败：{error}"
+            ) from error
+
     def analyze_webpage(
         self,
         *,

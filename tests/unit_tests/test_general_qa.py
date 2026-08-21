@@ -71,7 +71,7 @@ class GeneralQANodeTests(unittest.TestCase):
         )
 
         self.assertEqual(result["qa_route"], "search")
-        self.assertEqual(result["query"], "上海后天天气")
+        self.assertEqual(result["search_query"], "上海后天天气")
         self.assertTrue(result["requires_fresh_data"])
         self.assertEqual(model.structured_method, "function_calling")
         router_prompt = model.router_messages[-1].content
@@ -96,7 +96,10 @@ class GeneralQANodeTests(unittest.TestCase):
         )
 
         self.assertEqual(result["qa_route"], "search")
-        self.assertEqual(result["query"], "帮我搜索 LangGraph 是什么")
+        self.assertEqual(
+            result["search_query"],
+            "帮我搜索 LangGraph 是什么",
+        )
 
     def test_greeting_uses_direct_rule_without_router_model(self) -> None:
         """简单问候不浪费一次路由 LLM 调用。"""
@@ -112,7 +115,7 @@ class GeneralQANodeTests(unittest.TestCase):
         )
 
         self.assertEqual(result["qa_route"], "direct")
-        self.assertFalse(result["need_search"])
+        self.assertEqual(result["search_query"], "")
 
     def test_translation_with_time_word_stays_direct(self) -> None:
         """翻译任务中的“今天”只是待处理文本，不代表需要实时搜索。"""
@@ -167,11 +170,23 @@ class GeneralQANodeTests(unittest.TestCase):
 
 
 class GeneralQAGraphTests(unittest.TestCase):
+    def test_graph_exposes_minimal_public_schema(self) -> None:
+        """子图公共接口不应暴露上下文、路由和搜索过程状态。"""
+
+        input_properties = general_qa_graph.get_input_jsonschema()["properties"]
+        output_properties = general_qa_graph.get_output_jsonschema()["properties"]
+
+        self.assertEqual(
+            set(input_properties),
+            {"messages", "user_id", "thread_id"},
+        )
+        self.assertEqual(set(output_properties), {"messages", "search_error"})
+
     def test_graph_contains_confirmed_pipeline(self) -> None:
         node_names = set(general_qa_graph.get_graph().nodes)
         self.assertTrue(
             {
-                "context_management",
+                "prepare_context",
                 "decide_search",
                 "generate_direct_answer",
                 "web_search",

@@ -214,6 +214,19 @@ class CustomerServiceNodeTests(unittest.TestCase):
         self.assertEqual(result["routing_messages"], conversation[-5:])
         self.assertEqual(messages[0].content, "系统消息")
 
+    def test_routing_context_records_latest_human_as_turn_start(self) -> None:
+        messages = [
+            HumanMessage(content="旧问题", id="old-human"),
+            AIMessage(content="旧回答", id="old-ai"),
+            HumanMessage(content="当前问题", id="current-human"),
+        ]
+
+        result = CustomerServiceNodes().prepare_routing_context(
+            {"messages": messages}
+        )
+
+        self.assertEqual(result["current_turn_start_message_id"], "current-human")
+
     def test_identifies_recommendation_from_recent_context(self) -> None:
         model = FakeStructuredIntentModel(
             CustomerIntentDecision(
@@ -285,6 +298,34 @@ class PreferenceLoadingTests(unittest.TestCase):
 
 
 class CustomerServiceGraphTests(unittest.TestCase):
+    @staticmethod
+    def _run_with_internal_state(graph, input_state, config=None) -> dict:
+        """运行主图并返回 values 流中的最终完整内部状态。"""
+
+        states = list(
+            graph.stream(
+                input_state,
+                config,
+                stream_mode="values",
+            )
+        )
+        if not states:
+            raise AssertionError("主图没有产生状态快照")
+        return states[-1]
+
+    def test_graph_exposes_messages_only_public_schema(self) -> None:
+        """主图公共接口只暴露消息，过程状态留在图内部。"""
+
+        input_properties = customer_service_graph.get_input_jsonschema()[
+            "properties"
+        ]
+        output_properties = customer_service_graph.get_output_jsonschema()[
+            "properties"
+        ]
+
+        self.assertEqual(set(input_properties), {"messages"})
+        self.assertEqual(set(output_properties), {"messages"})
+
     def test_graph_contains_main_pipeline_and_placeholders(self) -> None:
         node_names = set(customer_service_graph.get_graph().nodes)
         self.assertTrue(
@@ -340,7 +381,8 @@ class CustomerServiceGraphTests(unittest.TestCase):
             store=store,
             name="test_customer_service_booking",
         )
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {"messages": [HumanMessage(content="帮我预订一套房")]},
             {"configurable": {"user_id": "lk"}},
         )
@@ -353,6 +395,7 @@ class CustomerServiceGraphTests(unittest.TestCase):
             result["messages"][-1].content,
         )
         self.assertFalse(result["preferences_saved"])
+        self.assertIsNone(result["current_turn_start_message_id"])
 
     def test_booking_branch_extracts_and_saves_current_turn_preferences(
         self,
@@ -375,7 +418,8 @@ class CustomerServiceGraphTests(unittest.TestCase):
             store=store,
             name="test_customer_service_preference_extraction",
         )
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {
                 "messages": [
                     HumanMessage(content="我想预订一个合肥北城的房子")
@@ -394,6 +438,7 @@ class CustomerServiceGraphTests(unittest.TestCase):
             "11111111-2222-3333-4444-555555555555",
             result["messages"][-1].content,
         )
+        self.assertIsNone(result["current_turn_start_message_id"])
 
     def test_order_history_branch_queries_orders_then_saves_preferences(
         self,
@@ -425,7 +470,8 @@ class CustomerServiceGraphTests(unittest.TestCase):
             name="test_customer_service_order_history",
         )
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {"messages": [HumanMessage(content="查看我的订单")]},
             {"configurable": {"user_id": "lk"}},
         )
@@ -457,13 +503,14 @@ class CustomerServiceGraphTests(unittest.TestCase):
             name="test_full_recommendation_flow",
         )
 
-        result = graph.invoke(
+        result = self._run_with_internal_state(
+            graph,
             {
                 "messages": [
                     HumanMessage(content="推荐合肥1500到3000元的房子")
                 ],
-                "user_id": "lk",
-            }
+            },
+            {"configurable": {"user_id": "lk"}},
         )
 
         self.assertEqual(result["customer_intent"], "recommend_rental")

@@ -148,11 +148,17 @@ class PreferenceExtractionNodes:
         self,
         state: PreferenceState,
     ) -> dict[str, Any]:
-        """只分析最近一轮；失败时保留既有状态并让主业务继续。"""
+        """分析当前业务轮并在提取完成后清空本轮起点。"""
 
-        current_turn = _current_turn_messages(state.get("messages", []))
+        current_turn = _current_turn_messages(
+            state.get("messages", []),
+            state.get("current_turn_start_message_id"),
+        )
         if not current_turn:
-            return {"preference_extraction_error": ""}
+            return {
+                "preference_extraction_error": "",
+                "current_turn_start_message_id": None,
+            }
 
         try:
             extraction_model = self._model_factory().with_structured_output(
@@ -179,7 +185,10 @@ class PreferenceExtractionNodes:
             if not isinstance(decision, PreferenceExtractionDecision):
                 decision = PreferenceExtractionDecision.model_validate(decision)
             if not decision.rental_related:
-                return {"preference_extraction_error": ""}
+                return {
+                    "preference_extraction_error": "",
+                    "current_turn_start_message_id": None,
+                }
 
             updates, clear_fields = _build_preference_delta(
                 stored_preferences=state.get("user_preferences", {}),
@@ -191,17 +200,19 @@ class PreferenceExtractionNodes:
                 "preference_updates": updates,
                 "preference_clear_fields": clear_fields,
                 "preference_extraction_error": "",
+                "current_turn_start_message_id": None,
             }
         except Exception as error:
             # 偏好属于附加能力；提取失败不得覆盖业务答案或阻断整轮图运行。
             return {
-                "preference_extraction_error": f"{type(error).__name__}: {error}"
+                "preference_extraction_error": f"{type(error).__name__}: {error}",
+                "current_turn_start_message_id": None,
             }
 
 
 _PREFERENCE_EXTRACTION_PROMPT = """你是租房客服的用户偏好提取器，不回答用户问题。
-只分析“当前轮对话”：最近一条用户消息以及它之后的助手回复。用户消息是唯一事实
-来源；助手回复只帮助理解上下文，绝不能把助手自行推荐的新地点、房型或预算当成
+只分析当前业务流程起点之后的全部对话。所有用户消息都是事实来源；助手回复只帮助
+理解上下文，绝不能把助手自行推荐的新地点、房型或预算当成
 用户偏好。所有业务分支都可能进入本节点，但只有用户明确表达本人租房条件、修改或
 删除旧租房偏好时，rental_related才为true。天气、旅游、买房、商品价格、工资、订单
 金额等内容都不是租房月租预算。“帮朋友找”“假设我去某地”等第三方或假设条件也不
@@ -318,25 +329,29 @@ def save_preferences(
     }
 
 
-def _current_turn_messages(messages: Sequence[Any]) -> list[BaseMessage]:
-    """返回最近一条用户消息及其后续助手消息，忽略更早轮次。"""
+def _current_turn_messages(
+    messages: Sequence[Any],
+    start_message_id: str | None,
+) -> list[BaseMessage]:
+    """从业务流程起点读取到末尾，忽略起点前的历史消息。"""
 
-    latest_human_index: int | None = None
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if (
-            isinstance(message, HumanMessage)
-            and isinstance(message.content, str)
-            and message.content.strip()
-        ):
-            latest_human_index = index
-            break
-    if latest_human_index is None:
+    if not start_message_id:
+        return []
+
+    start_index = next(
+        (
+            index
+            for index, message in enumerate(messages)
+            if getattr(message, "id", None) == start_message_id
+        ),
+        None,
+    )
+    if start_index is None:
         return []
 
     return [
         message
-        for message in messages[latest_human_index:]
+        for message in messages[start_index:]
         if isinstance(message, (HumanMessage, AIMessage))
         and isinstance(message.content, str)
         and message.content.strip()

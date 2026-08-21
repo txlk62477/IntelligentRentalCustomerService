@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from agent.state.web_search import WebPageState, WebSearchState
 ScreenshotRetention = Literal["none", "disk", "state"]
 VisionFactory = Callable[[], Any]
 PageReader = Callable[..., dict[str, Any]]
+VisionWarmup = Callable[[], None]
 
 
 def _latest_user_question(state: WebSearchState) -> str:
@@ -37,18 +39,36 @@ def _latest_user_question(state: WebSearchState) -> str:
     raise ValueError("没有找到可搜索的用户问题")
 
 
-def search_web(state: WebSearchState) -> dict[str, Any]:
-    """调用 AnySearch，并清空上一次动态网页处理留下的结果。"""
+def search_web(
+    state: WebSearchState,
+    *,
+    vision_warmup: VisionWarmup | None = None,
+) -> dict[str, Any]:
+    """预热视觉模型后调用 AnySearch，并清空上一轮结果。"""
 
-    # web_search只回答本轮传入的问题。多轮上下文补全由外部主图负责，
-    # 不能优先读取状态中的query，否则同一Thread会重复使用上一轮搜索词。
-    query = _latest_user_question(state)
+    # 外部主图可以传入结合上下文补全后的search_query；单独使用本子图时，
+    # 则从最新HumanMessage提取。不能读取旧query，避免同一Thread复用上轮搜索词。
+    planned_query = state.get("search_query", "")
+    query = (
+        planned_query.strip()
+        if isinstance(planned_query, str) and planned_query.strip()
+        else _latest_user_question(state)
+    )
     reset = {
         "query": query,
         "browser_results": [],
         # page_results 使用列表加法 reducer，Overwrite 用于开始新一轮时彻底清空。
         "page_results": Overwrite(value=[]),
     }
+    try:
+        warm_up = vision_warmup or (lambda: get_vision_client().warm_up())
+        warm_up()
+    except Exception as error:
+        return {
+            **reset,
+            "search_results": [],
+            "search_error": f"视觉模型不可用：{type(error).__name__}: {error}",
+        }
     try:
         # 使用工具的 invoke 接口，使搜索作为独立 Tool Run 出现在 LangSmith 中。
         raw_results = anysearch_web_search.invoke({"query": query})
@@ -104,6 +124,11 @@ class WebPageProcessingNodes:
         # Chromium实例数量和同时发送给Windows Ollama的图片请求数量。
         self._browser_gate = BoundedSemaphore(browser_max_concurrency)
         self._vision_gate = BoundedSemaphore(vision_max_concurrency)
+
+    def warm_up_vision_model(self) -> None:
+        """预热页面视觉分析将使用的模型。"""
+
+        self._vision_factory().warm_up()
 
     def playwright_read_page(
         self,
@@ -208,6 +233,17 @@ def build_webpage_processing_nodes() -> WebPageProcessingNodes:
             "WEB_SCREENSHOT_DIR",
             "artifacts/web_screenshots",
         ),
+    )
+
+
+def build_search_web_node(
+    page_nodes: WebPageProcessingNodes,
+) -> Callable[[WebSearchState], dict[str, Any]]:
+    """构建与页面处理节点共享视觉客户端的 AnySearch 节点。"""
+
+    return partial(
+        search_web,
+        vision_warmup=page_nodes.warm_up_vision_model,
     )
 
 
