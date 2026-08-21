@@ -11,6 +11,7 @@ from agent.common.database import SQLTools
 from agent.common.llm import build_chat_model
 from agent.graph.general_qa import build_general_qa_graph
 from agent.graph.order_history import build_order_history_graph
+from agent.graph.order_cancellation import build_order_cancellation_graph
 from agent.graph.rental_booking import build_rental_booking_graph
 from agent.graph.rental_recommendation import build_rental_recommendation_graph
 from agent.node.customer_service import CustomerServiceNodes
@@ -63,6 +64,12 @@ def build_customer_service_graph(
         booking_db_factory=booking_db_factory or PostgresBookingDB,
         name=f"{name}_order_history",
     )
+    order_cancellation_subgraph = build_order_cancellation_graph(
+        model_factory=model_factory,
+        booking_db_factory=booking_db_factory or PostgresBookingDB,
+        sql_tools_factory=rental_sql_tools_factory,
+        name=f"{name}_order_cancellation",
+    )
 
     # 主图公共接口只接收和返回消息；身份通过 configurable 传入，路由、上下文、
     # 偏好和业务过程字段全部保留在内部状态与 checkpoint 中。
@@ -77,6 +84,7 @@ def build_customer_service_graph(
     builder.add_node("general_qa", general_qa_subgraph)
     builder.add_node("recommend_rental", rental_recommendation_subgraph)
     builder.add_node("reserve_rental", rental_booking_subgraph)
+    builder.add_node("cancel_order", order_cancellation_subgraph)
     builder.add_node("order_history", order_history_subgraph)
     builder.add_node(
         "extract_preference_updates",
@@ -94,6 +102,7 @@ def build_customer_service_graph(
             "general_qa": "general_qa",
             "recommend_rental": "recommend_rental",
             "reserve_rental": "reserve_rental",
+            "cancel_order": "cancel_order",
             "order_history": "order_history",
         },
     )
@@ -106,6 +115,10 @@ def build_customer_service_graph(
     )
     builder.add_edge(
         "reserve_rental",
+        "extract_preference_updates",
+    )
+    builder.add_edge(
+        "cancel_order",
         "extract_preference_updates",
     )
     builder.add_edge(

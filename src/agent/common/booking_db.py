@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Protocol
 from unicodedata import normalize as unicode_normalize
 from uuid import uuid4
@@ -49,6 +51,15 @@ class BookingCreateResult:
 
 
 @dataclass(frozen=True, slots=True)
+class BookingCancellationResult:
+    """一次软取消事务的结果；失败时 reason 表示稳定的业务原因。"""
+
+    success: bool
+    reason: str = ""
+    order: OrderRecord | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class OrderRecord:
     """历史订单的一条查询结果。"""
 
@@ -61,6 +72,7 @@ class OrderRecord:
     status: str
     price: float | None = None
     created_at: str = ""
+    cancelled_at: str = ""
 
 
 class BookingDB(Protocol):
@@ -84,6 +96,14 @@ class BookingDB(Protocol):
         limit: int,
     ) -> list[OrderRecord]:
         """按创建时间倒序返回指定用户最近的订单，最多 limit 条。"""
+
+    def cancel_booking(
+        self,
+        *,
+        user_id: str,
+        order_no: str,
+    ) -> BookingCancellationResult:
+        """仅软取消属于该用户且尚未入住的 confirmed 订单。"""
 
 
 def normalize_house_title(value: str) -> str:
@@ -147,7 +167,8 @@ class PostgresBookingDB:
                         check_out_date DATE NOT NULL,
                         status TEXT NOT NULL DEFAULT 'confirmed',
                         price NUMERIC(12, 2),
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        cancelled_at TIMESTAMPTZ
                     )
                     """
                 )
@@ -155,6 +176,13 @@ class PostgresBookingDB:
                     """
                     CREATE INDEX IF NOT EXISTS idx_booking_order_house_dates
                     ON booking_order (house_id, check_in_date, check_out_date)
+                    """
+                )
+                # CREATE TABLE IF NOT EXISTS 不会给旧表补列，因此单独做幂等迁移。
+                conn.execute(
+                    """
+                    ALTER TABLE booking_order
+                    ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ
                     """
                 )
 
@@ -283,9 +311,80 @@ class PostgresBookingDB:
                 created_at=row["created_at"].isoformat()
                 if row["created_at"] is not None
                 else "",
+                cancelled_at=row.get("cancelled_at").isoformat()
+                if row.get("cancelled_at") is not None
+                else "",
             )
             for row in rows
         ]
+
+    def cancel_booking(
+        self,
+        *,
+        user_id: str,
+        order_no: str,
+    ) -> BookingCancellationResult:
+        """原子软取消订单，并在写入条件中再次校验归属、状态和入住日期。"""
+
+        self.ensure_schema()
+        try:
+            with psycopg.connect(
+                self._postgres_uri, row_factory=dict_row
+            ) as conn:
+                with conn.transaction():
+                    row = conn.execute(
+                        """
+                        UPDATE booking_order
+                        SET status = 'cancelled', cancelled_at = now()
+                        WHERE order_no = %(order_no)s
+                          AND user_id = %(user_id)s
+                          AND status = 'confirmed'
+                          AND check_in_date > CURRENT_DATE
+                        RETURNING order_no, house_id, house_title, phone,
+                                  check_in_date, check_out_date, status, price,
+                                  created_at, cancelled_at
+                        """,
+                        {"order_no": order_no, "user_id": user_id},
+                    ).fetchone()
+                    if row is not None:
+                        return BookingCancellationResult(
+                            success=True,
+                            order=_order_record_from_row(row),
+                        )
+
+                    # UPDATE 未命中时仅在同一用户边界内诊断稳定业务原因。
+                    existing = conn.execute(
+                        """
+                        SELECT status, check_in_date
+                        FROM booking_order
+                        WHERE order_no = %(order_no)s
+                          AND user_id = %(user_id)s
+                        LIMIT 1
+                        """,
+                        {"order_no": order_no, "user_id": user_id},
+                    ).fetchone()
+                    if existing is None:
+                        reason = "order_not_found"
+                    elif existing["status"] == "cancelled":
+                        reason = "already_cancelled"
+                    elif existing["check_in_date"] <= date.today():
+                        reason = "already_started"
+                    else:
+                        reason = "not_cancellable"
+                    return BookingCancellationResult(
+                        success=False,
+                        reason=reason,
+                    )
+        except psycopg.errors.UndefinedTable:
+            return BookingCancellationResult(
+                success=False,
+                reason="order_not_found",
+            )
+        except psycopg.Error as error:
+            return BookingCancellationResult(
+                success=False,
+                reason=f"database_error:{type(error).__name__}",
+            )
 
     @staticmethod
     def _find_houses(
@@ -352,6 +451,7 @@ class PostgresBookingDB:
             """
             SELECT 1 FROM booking_order
             WHERE house_id = %(house_id)s
+              AND status = 'confirmed'
               AND check_in_date < %(check_out_date)s
               AND check_out_date > %(check_in_date)s
             LIMIT 1
@@ -363,3 +463,24 @@ class PostgresBookingDB:
             },
         ).fetchone()
         return row is not None
+
+
+def _order_record_from_row(row: Mapping[str, Any]) -> OrderRecord:
+    """把 psycopg 字典行稳定转换成业务订单对象。"""
+
+    created_at = row.get("created_at")
+    cancelled_at = row.get("cancelled_at")
+    return OrderRecord(
+        order_no=str(row["order_no"]),
+        house_id=int(row["house_id"]),
+        house_title=str(row["house_title"]),
+        phone=str(row["phone"]),
+        check_in_date=str(row["check_in_date"]),
+        check_out_date=str(row["check_out_date"]),
+        status=str(row["status"]),
+        price=float(row["price"]) if row.get("price") is not None else None,
+        created_at=created_at.isoformat() if created_at is not None else "",
+        cancelled_at=(
+            cancelled_at.isoformat() if cancelled_at is not None else ""
+        ),
+    )

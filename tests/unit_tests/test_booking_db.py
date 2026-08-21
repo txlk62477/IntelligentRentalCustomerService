@@ -12,6 +12,7 @@ import psycopg
 
 from agent.common.booking_db import (
     MAX_HOUSE_CANDIDATES,
+    BookingCancellationResult,
     HouseCandidate,
     PostgresBookingDB,
     normalize_house_title,
@@ -90,7 +91,7 @@ def _house_groups(
     overlap: bool,
     multiple: bool = False,
 ) -> list[list[dict]]:
-    groups: list[list[dict]] = [[], []]  # ensure_schema 两条 DDL
+    groups: list[list[dict]] = [[], [], []]  # ensure_schema 三条 DDL
     if found:
         if multiple:
             groups.append([])  # 规范化精确匹配无结果
@@ -186,7 +187,7 @@ class PostgresBookingDBTests(unittest.TestCase):
         )
 
         self.assertTrue(result.success)
-        exact_sql, exact_params = conn.executed[2]  # ensure×2 之后的精确匹配
+        exact_sql, exact_params = conn.executed[3]  # ensure×3 之后的精确匹配
         self.assertIn("regexp_replace(title, '\\s', '', 'g')", exact_sql)
         self.assertEqual(exact_params["title"], "合租·泊澜地小区3室2厅")
 
@@ -200,7 +201,7 @@ class PostgresBookingDBTests(unittest.TestCase):
 
         self.assertFalse(result.success)
         self.assertIn("该房源不存在", result.error)
-        ilike_sql, ilike_params = conn.executed[3]  # ensure×2 + 精确之后
+        ilike_sql, ilike_params = conn.executed[4]  # ensure×3 + 精确之后
         self.assertIn("ILIKE %(pattern)s", ilike_sql)
         self.assertEqual(ilike_params["pattern"], "%泊澜地\\%小区%")
         self.assertEqual(ilike_params["limit"], MAX_HOUSE_CANDIDATES)
@@ -217,6 +218,10 @@ class PostgresBookingDBTests(unittest.TestCase):
             "INSERT INTO booking_order",
             [sql for sql, _ in conn.executed],
         )
+        overlap_sql = next(
+            sql for sql, _ in conn.executed if "SELECT 1 FROM booking_order" in sql
+        )
+        self.assertIn("status = 'confirmed'", overlap_sql)
 
     def test_house_not_found_rejects_booking(self) -> None:
         conn = FakeConnection(_house_groups(found=False, overlap=False))
@@ -228,7 +233,7 @@ class PostgresBookingDBTests(unittest.TestCase):
         self.assertIn("该房源不存在", result.error)
         self.assertEqual(
             len([sql for sql, _ in conn.executed]),
-            4,  # ensure×2 + 精确匹配 + ILIKE
+            5,  # ensure×3 + 精确匹配 + ILIKE
         )
 
     def test_serialization_failure_is_reported_as_overlap(self) -> None:
@@ -291,6 +296,68 @@ class PostgresBookingDBTests(unittest.TestCase):
         orders = db.list_recent_orders(user_id="lk", limit=1)
 
         self.assertEqual(orders, [])
+
+    def test_cancel_booking_soft_cancels_only_current_users_future_order(
+        self,
+    ) -> None:
+        cancelled_at = datetime(2026, 8, 21, 12, 0, 0)
+        conn = FakeConnection(
+            [
+                [],
+                [],
+                [],
+                [
+                    {
+                        "order_no": "11111111-2222-3333-4444-555555555555",
+                        "house_id": 11000010001,
+                        "house_title": "合肥北城一号院",
+                        "phone": "13800138000",
+                        "check_in_date": date(2099, 9, 1),
+                        "check_out_date": date(2099, 9, 5),
+                        "status": "cancelled",
+                        "price": 2200,
+                        "created_at": datetime(2026, 8, 19, 10, 0, 0),
+                        "cancelled_at": cancelled_at,
+                    }
+                ],
+            ]
+        )
+        db = self._db(conn)
+
+        result = db.cancel_booking(
+            user_id="lk",
+            order_no="11111111-2222-3333-4444-555555555555",
+        )
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.order.status, "cancelled")
+        self.assertEqual(result.order.cancelled_at, cancelled_at.isoformat())
+        update_sql, params = conn.executed[3]
+        self.assertIn("SET status = 'cancelled', cancelled_at = now()", update_sql)
+        self.assertIn("user_id = %(user_id)s", update_sql)
+        self.assertIn("status = 'confirmed'", update_sql)
+        self.assertIn("check_in_date > CURRENT_DATE", update_sql)
+        self.assertEqual(params["user_id"], "lk")
+
+    def test_cancel_booking_reports_already_cancelled_within_same_user(self) -> None:
+        conn = FakeConnection(
+            [
+                [],
+                [],
+                [],
+                [],
+                [{"status": "cancelled", "check_in_date": date(2099, 9, 1)}],
+            ]
+        )
+        db = self._db(conn)
+
+        result = db.cancel_booking(user_id="lk", order_no="existing-order")
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.reason, "already_cancelled")
+        diagnostic_sql, params = conn.executed[4]
+        self.assertIn("user_id = %(user_id)s", diagnostic_sql)
+        self.assertEqual(params, {"order_no": "existing-order", "user_id": "lk"})
 
     def test_missing_postgres_uri_raises(self) -> None:
         with patch.dict(os.environ, {"POSTGRES_URI": ""}):

@@ -7,6 +7,7 @@
     "information_collection": "./src/agent/graph/information_collection.py:information_collection_graph",
     "rental_recommendation": "./src/agent/graph/rental_recommendation.py:rental_recommendation_graph",
     "rental_booking": "./src/agent/graph/rental_booking.py:rental_booking_graph",
+    "order_cancellation": "./src/agent/graph/order_cancellation.py:order_cancellation_graph",
     "order_history": "./src/agent/graph/order_history.py:order_history_graph",
     "general_qa": "./src/agent/graph/general_qa.py:general_qa_graph",
     "web_search": "./src/agent/graph/web_search.py:web_search_graph"

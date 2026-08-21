@@ -14,6 +14,7 @@ CustomerIntent = Literal[
     "general_qa",
     "recommend_rental",
     "reserve_rental",
+    "cancel_order",
     "order_history",
 ]
 

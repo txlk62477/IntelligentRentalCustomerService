@@ -336,6 +336,7 @@ class CustomerServiceGraphTests(unittest.TestCase):
                 "general_qa",
                 "recommend_rental",
                 "reserve_rental",
+                "cancel_order",
                 "order_history",
                 "extract_preference_updates",
                 "save_preferences",
@@ -348,6 +349,7 @@ class CustomerServiceGraphTests(unittest.TestCase):
             "general_qa",
             "recommend_rental",
             "reserve_rental",
+            "cancel_order",
             "order_history",
         ):
             with self.subTest(intent=intent):
@@ -544,6 +546,10 @@ class CustomerServiceGraphTests(unittest.TestCase):
         self.assertEqual(
             config["graphs"]["order_history"],
             "./src/agent/graph/order_history.py:order_history_graph",
+        )
+        self.assertEqual(
+            config["graphs"]["order_cancellation"],
+            "./src/agent/graph/order_cancellation.py:order_cancellation_graph",
         )
 
 
