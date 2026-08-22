@@ -27,6 +27,7 @@ QueryOperator = Literal[
     "between",
     "in",
     "contains",
+    "contains_any",
     "startswith",
     "is_null",
     "is_not_null",
@@ -69,9 +70,9 @@ class QueryCondition(BaseModel):
         elif self.operator == "between":
             if not isinstance(self.value, list) or len(self.value) != 2:
                 raise ValueError("between 的 value 必须恰好包含两个值")
-        elif self.operator == "in":
+        elif self.operator in {"in", "contains_any"}:
             if not isinstance(self.value, list) or not self.value:
-                raise ValueError("in 的 value 必须是非空列表")
+                raise ValueError(f"{self.operator} 的 value 必须是非空列表")
         elif self.value is None:
             raise ValueError(f"{self.operator} 条件缺少 value")
         return self
@@ -224,8 +225,11 @@ class DatabaseQueryNodes:
                             "要求转换为结构化SQLQueryPlan，不输出SQL。select_columns、"
                             "筛选列和排序列必须真实存在于Schema。多个filter_groups之间"
                             "固定为AND；同组条件按照logic连接。contains表示不区分大小写"
-                            "的包含匹配。不要添加用户没有要求的筛选条件。查询行数由系统"
-                            "统一限制，不需要在计划中表达LIMIT。"
+                            "的包含匹配。对于house表，region_name和community_name必须"
+                            "使用contains（多个区域使用contains_any），禁止使用eq或in，"
+                            "因为用户输入的区域简称可能对应数据库中的‘包河区’等完整名称。"
+                            "不要添加用户没有要求的筛选条件。查询行数由系统统一限制，不需要"
+                            "在计划中表达LIMIT。"
                         )
                     ),
                     HumanMessage(
@@ -241,6 +245,7 @@ class DatabaseQueryNodes:
             )
             if not isinstance(plan, SQLQueryPlan):
                 plan = SQLQueryPlan.model_validate(plan)
+            plan = _force_house_location_contains(plan, state["table_name"])
             query = compile_select_query(
                 table_name=state["table_name"],
                 plan=plan,
@@ -429,6 +434,11 @@ def _compile_condition(condition: QueryCondition) -> str:
         return f"{column} IN (" + ", ".join(_sql_literal(item) for item in value) + ")"
     if operator == "contains":
         return f"{column} ILIKE {_like_literal(value, prefix=True, suffix=True)}"
+    if operator == "contains_any":
+        return "(" + " OR ".join(
+            f"{column} ILIKE {_like_literal(item, prefix=True, suffix=True)}"
+            for item in value
+        ) + ")"
     if operator == "startswith":
         return f"{column} ILIKE {_like_literal(value, suffix=True)}"
     if operator == "is_null":
@@ -436,6 +446,45 @@ def _compile_condition(condition: QueryCondition) -> str:
     if operator == "is_not_null":
         return f"{column} IS NOT NULL"
     raise ValueError(f"不支持的查询运算符：{operator}")
+
+
+_FUZZY_HOUSE_LOCATION_COLUMNS = frozenset(
+    {"region_name", "community_name"}
+)
+
+
+def _force_house_location_contains(
+    plan: SQLQueryPlan,
+    table_name: str,
+) -> SQLQueryPlan:
+    """房源区域和小区统一使用包含匹配，避免简称匹配不到全称。"""
+
+    if table_name != "house":
+        return plan
+
+    groups: list[QueryFilterGroup] = []
+    for group in plan.filter_groups:
+        conditions: list[QueryCondition] = []
+        for condition in group.conditions:
+            if condition.column not in _FUZZY_HOUSE_LOCATION_COLUMNS:
+                conditions.append(condition)
+                continue
+            if condition.operator in {"eq", "startswith"}:
+                conditions.append(
+                    condition.model_copy(
+                        update={"operator": "contains"},
+                    )
+                )
+            elif condition.operator == "in":
+                conditions.append(
+                    condition.model_copy(
+                        update={"operator": "contains_any"},
+                    )
+                )
+            else:
+                conditions.append(condition)
+        groups.append(group.model_copy(update={"conditions": conditions}))
+    return plan.model_copy(update={"filter_groups": groups})
 
 
 def _validate_column_name(value: str) -> str:

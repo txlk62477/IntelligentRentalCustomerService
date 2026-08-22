@@ -215,6 +215,63 @@ class DatabaseQueryGraphTests(unittest.TestCase):
         self.assertEqual(model.method, "function_calling")
         self.assertIn("查询1500到3000元", model.messages[-1].content)
 
+    def test_house_location_filters_are_forced_to_contains(self) -> None:
+        model = FakeQueryModel(
+            [
+                {
+                    "select_columns": ["title", "price"],
+                    "filter_groups": [
+                        {
+                            "conditions": [
+                                {
+                                    "column": "city_name",
+                                    "operator": "eq",
+                                    "value": "合肥",
+                                },
+                                {
+                                    "column": "region_name",
+                                    "operator": "eq",
+                                    "value": "包河",
+                                },
+                                {
+                                    "column": "community_name",
+                                    "operator": "eq",
+                                    "value": "滨湖",
+                                },
+                                {
+                                    "column": "price",
+                                    "operator": "between",
+                                    "value": [500, 5000],
+                                },
+                            ]
+                        }
+                    ],
+                }
+            ]
+        )
+        tools = FakeSQLTools(["[('房源A', 2000)]"])
+        graph = build_database_query_graph(
+            allowed_tables={"house"},
+            model_factory=lambda: model,
+            sql_tools_factory=lambda _model: tools,
+        )
+
+        result = graph.invoke(
+            {
+                "query_request": "查询合肥包河滨湖500到5000元的房源",
+                "table_name": "house",
+                "max_rows": 5,
+            }
+        )
+
+        self.assertEqual(result["query_status"], "success")
+        query = tools.executed_queries[0]
+        self.assertIn('"region_name" ILIKE', query)
+        self.assertIn("'%包河%'", query)
+        self.assertIn('"community_name" ILIKE', query)
+        self.assertIn("'%滨湖%'", query)
+        self.assertIn('"city_name" = \'合肥\'', query)
+
     def test_empty_result_ends_without_retry(self) -> None:
         model = FakeQueryModel([_plan()])
         tools = FakeSQLTools([""])
