@@ -1,207 +1,217 @@
-# 智能客服系统（LangGraph 基础工程）
+# Intelligent Rental Customer Service
 
-这是一个按 LangGraph 官方应用结构创建的 Python 项目。目前包含：
+一个基于 LangGraph 的多轮智能租房客服系统。项目采用“主图路由 + 独立业务子图”
+架构，集成 DeepSeek、PostgreSQL、AnySearch、Playwright 和 Ollama，支持房源推荐、
+预订、订单查询、订单取消、联网问答与跨会话用户偏好。
 
-- DeepSeek 官方接口可由 `langchain-deepseek` 的 `ChatDeepSeek` 调用；
-- LangGraph Agent Server 和 Studio 可以加载并运行图；
-- 启用 LangSmith 后可以自动查看调用链；
-- 项目可以构建为官方 LangGraph Docker 镜像。
-- 可复用的“必要信息收集”子图。
-- 可复用的上下文感知常规问答子图。
-- 可复用的 AnySearch + Playwright + 本地Qwen视觉识别联网搜索子图。
-- PostgreSQL 用户偏好统一保存节点。
+项目重点展示如何把 LLM 的语义理解能力与确定性业务规则、数据库事务、状态持久化和
+故障降级结合起来。每个业务图都可在 LangGraph Studio 中单独运行和调试。
 
-联网搜索和偏好保存目前可以在 Studio 中单独调试，未来由租房客服主图按需调用。
+## 功能
 
-## 1. 配置环境变量
+- 多轮对话上下文整理与话题记忆召回；
+- 常规问答，以及需要实时信息时的联网搜索；
+- 必要信息的结构化抽取、缺失判断和 `interrupt/resume` 补充；
+- 根据本轮要求和长期偏好推荐房源；
+- 校验手机号、房源和日期后创建预订订单；
+- 查询当前用户的历史订单；
+- 按订单号、房源或入住日期筛选并确认取消订单；
+- 使用受约束的查询计划生成只读 SQL；
+- 使用 Playwright 读取动态网页，并以 Ollama 视觉模型补充截图证据；
+- 通过输入/输出 Schema 限制各子图的公共状态接口。
 
-项目已生成本地 `.env`，请至少填写：
+## 总体架构
+
+```mermaid
+flowchart TD
+    START([START]) --> LOAD[load_preferences]
+    LOAD --> CONTEXT[prepare_routing_context]
+    CONTEXT --> INTENT{identify_intent}
+    INTENT -->|general_qa| QA[[general_qa]]
+    INTENT -->|recommend_rental| RECOMMEND[[rental_recommendation]]
+    INTENT -->|reserve_rental| BOOK[[rental_booking]]
+    INTENT -->|order_history| HISTORY[[order_history]]
+    INTENT -->|cancel_order| CANCEL[[order_cancellation]]
+    QA & RECOMMEND & BOOK & HISTORY & CANCEL --> EXTRACT[extract_preference_updates]
+    EXTRACT --> SAVE[save_preferences]
+    SAVE --> END([END])
+```
+
+主图只负责用户身份、轻量上下文、意图路由和偏好持久化；推荐、预订、订单等业务下沉
+到独立子图。父图与子图通过同名状态字段传递数据，公共输入/输出 Schema 隐藏 SQL、
+重试次数和中间结果等内部字段。
+
+`langgraph.json` 注册以下图：
+
+| 图 | 作用 |
+| --- | --- |
+| `customer_service` | 智能客服主入口 |
+| `general_qa` | 上下文问答与联网路由 |
+| `web_search` | AnySearch、网页读取、视觉分析和答案汇总 |
+| `information_collection` | 可复用的必要信息收集流程 |
+| `database_query` | 受控只读 SQL 查询 |
+| `rental_recommendation` | 偏好补全、信息收集和房源推荐 |
+| `rental_booking` | 预订信息校验和事务下单 |
+| `order_history` | 当前用户的历史订单查询 |
+| `order_cancellation` | 当前用户订单筛选、确认与软取消 |
+
+所有业务子图的真实节点和条件边 Mermaid 图见
+[设计说明](<docs/智能酒店客服(1).md>)。
+
+## 技术栈
+
+- Python 3.12
+- LangGraph / LangChain
+- DeepSeek `ChatDeepSeek`
+- PostgreSQL / pgvector / psycopg 3
+- AnySearch
+- Playwright Chromium
+- Ollama Embedding 与视觉模型
+- LangSmith（可选）
+
+## 快速开始
+
+### 1. 安装
+
+```bash
+git clone git@github.com:txlk62477/IntelligentRentalCustomerService.git
+cd IntelligentRentalCustomerService
+
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+playwright install chromium
+```
+
+### 2. 配置
+
+```bash
+cp .env.example .env
+```
+
+至少需要配置：
 
 ```dotenv
 DEEPSEEK_API_KEY=你的DeepSeek密钥
-LANGSMITH_TRACING=true
-LANGSMITH_API_KEY=你的LangSmith密钥
+POSTGRES_URI=postgresql://用户名:密码@localhost:5432/数据库名?sslmode=disable
+CHAT_USER_ID=demo-user
+CHAT_THREAD_ID=demo-thread
 ```
 
-如果暂时不需要 LangSmith 云端追踪，保持 `LANGSMITH_TRACING=false` 即可。不要提交 `.env`。
+按需启用联网搜索、Ollama 和观测能力：
 
-## 2. 启动官方开发服务
+```dotenv
+ANYSEARCH_API_KEY=你的AnySearch密钥
+
+OLLAMA_BASE_URL=http://127.0.0.1:11434
+OLLAMA_EMBEDDING_MODEL=qwen3-embedding:0.6b
+OLLAMA_VISION_MODEL=qwen3-vl:4b-instruct
+
+LANGSMITH_TRACING=false
+LANGSMITH_API_KEY=
+```
+
+`.env` 已被 `.gitignore` 排除，请勿把真实 API Key、数据库密码或 SSH 私钥提交到仓库。
+
+### 3. 准备依赖服务
+
+- PostgreSQL 用于 LangGraph checkpoint、订单和话题记忆；checkpoint 表和
+  `booking_order` 会由相应流程幂等初始化。
+- 房源推荐、预订和话题记忆依赖预先准备的 `house`、
+  `conversation_topic_memory` 表及 `vector` 扩展。
+- Ollama 是上下文向量和网页视觉分析的可选增强能力；视觉模型不可用时联网搜索仍会
+  使用 AnySearch 和 Playwright 文本。
+
+### 4. 启动 LangGraph
 
 ```bash
 source .venv/bin/activate
 langgraph dev
 ```
 
-默认服务地址为 `http://127.0.0.1:2024`。命令启动后会输出 Studio 地址。
+默认 Agent Server 地址为 `http://127.0.0.1:2024`。启动后可在 Studio 的图选择器中
+单独调试任意已注册图。
 
-- `information_collection`：租房推荐信息收集图；
-- `general_qa`：直接通过 `prepare_context` 节点完成上下文处理，再进行联网判断、直接回答或联网回答；
-- `web_search`：正式的联网搜索子图；
-- `anysearch_test`：AnySearch 搜索、Playwright读取动态网页后，由DeepSeek生成答案的调试图。
+### 5. 启动示例 Web 客户端
 
-信息收集图只有在城市、最低预算和最高预算都收集完成时才返回
-`collection_status=complete`。区域和房型是可选字段，不阻塞完成；连续 3 次
-LLM 抽取仍缺少必要字段时返回 `collection_status=incomplete`，并在
-`missing_required_fields` 中说明缺少哪些字段。
-
-`prepare_context` 节点不会删除或覆盖原始 `messages`。它保留最近10条 Human/AI 消息，
-把更早且未处理的消息交给DeepSeek按动态话题总结，再使用Windows Ollama的
-`qwen3-embedding:0.6b`生成1024维向量并写入PostgreSQL pgvector。
-
-每轮根据当前消息及前两条消息生成查询向量，先召回5个候选摘要，再由DeepSeek
-筛选最多3个，最终输出到 `context_messages`。后续LLM节点应使用
-`context_messages`，而不是直接使用完整 `messages`。关键输出字段包括：
-
-```text
-active_topic
-context_messages
-relevant_topic_summaries
-context_stats
-```
-
-正式联网搜索图会把AnySearch返回的每个网页动态分发到独立的
-`process_webpage`子图。每个子图先使用Playwright读取完整文本、JSON响应并截取
-顶部1440×1000可视区域，然后立即调用Windows Ollama中的
-`qwen3-vl:4b-instruct`提取与问题相关的动态时间、价格、状态、图表等视觉证据。
-不同网页流水线并行执行，默认最多同时运行3个浏览器、2个视觉请求。
-
-```dotenv
-OLLAMA_VISION_MODEL=qwen3-vl:4b-instruct
-OLLAMA_VISION_TIMEOUT=120
-WEB_BROWSER_MAX_CONCURRENCY=3
-WEB_VISION_MAX_CONCURRENCY=2
-WEB_SCREENSHOT_RETENTION=none
-WEB_SCREENSHOT_DIR=artifacts/web_screenshots
-```
-
-`WEB_SCREENSHOT_RETENTION`支持 `none`、`disk` 和 `state`。默认 `none`只保留
-`vision_description`；`disk`保存JPEG并在状态中记录路径；`state`把Base64保留在
-状态中。单个截图或视觉请求失败时会降级使用网页文本，不中断其他网页。
-
-Windows Ollama需要允许WSL访问，当前开发配置为：
-
-```dotenv
-OLLAMA_BASE_URL=http://host.docker.internal:11434
-OLLAMA_EMBEDDING_MODEL=qwen3-embedding:0.6b
-CONTEXT_RECENT_MESSAGES=10
-CONTEXT_RETRIEVAL_TOP_K=5
-CONTEXT_SELECTED_TOP_K=3
-CONTEXT_TOPIC_MERGE_THRESHOLD=0.70
-```
-
-Ollama不可用时会退化为最近5个数据库摘要；DeepSeek筛选也不可用时只使用最近
-10条消息，不阻塞主业务。话题记忆按 `user_id + thread_id` 隔离。
-
-测试 AnySearch 搜索图前，还需要在 `.env` 中填写：
-
-```dotenv
-ANYSEARCH_API_KEY=你的AnySearch密钥
-```
-
-在 Studio 中选择 `web_search`（或保留的 `anysearch_test`），输入消息即可在
-LangSmith Trace 中查看：
-
-```text
-anysearch_search → playwright_read → generate_answer
-```
-
-AnySearch返回多少条结果，Playwright就读取多少条，默认最多同时打开3个页面。
-如果单个网页超时、拒绝访问或读取失败，该条结果会保留AnySearch原始内容，
-不会导致整次问答失败。第一版提取JavaScript渲染后的DOM文本和JSON响应，
-暂不使用截图或视觉模型。
-
-## 3. 运行离线测试
-
-测试使用假的结构化模型，不会消耗 DeepSeek Token：
+另开一个终端：
 
 ```bash
 source .venv/bin/activate
-python -m unittest discover -s tests -t . -v
+python web/app.py
 ```
 
-首次安装依赖后，还需要下载Playwright使用的Chromium浏览器：
+浏览器访问 `http://127.0.0.1:8080`。Web 客户端调用 `customer_service` 主图，并处理
+流式消息和 `interrupt/resume`。调试日志使用 SSE `tasks` 事件显示节点开始及真实
+`result`；`updates` 仅用于状态增量和中断，因此公共输出 Schema 过滤内部字段时不会再
+打印误导性的 `输出: null`。
 
-```bash
-playwright install chromium
-```
+## 测试
 
-## 4. PostgreSQL
-
-当前 WSL 开发环境连接地址为：
-
-```text
-postgresql://langchain:langchain_dev@localhost:5432/langchain?sslmode=disable
-```
-
-`借鉴/sql/bitehouse_prd.sql` 是 MySQL 导出文件。项目保留原文件不动，并通过
-PostgreSQL 导入器将其中 8,912 条房源写入 `public.house`：
-
-```bash
-cd /home/lk/langchain/intelligent_customer_service
-source .venv/bin/activate
-python ../借鉴/sql/import_bitehouse_to_postgres.py
-```
-
-导入器使用房源 `id` 执行 upsert，可安全重复运行，不会先删除现有表。
-PostgreSQL 表结构位于 `借鉴/sql/postgresql_schema.sql`。
-
-`save_preferences` 只保存业务子图明确写入 `preference_updates` 的字段，不调用
-LLM 猜测。当前支持城市、区域列表、预算范围、房型列表、整租/合租、通勤地点和
-最长通勤时间。客服主图传给该节点的状态增量示例：
-
-```json
-{
-  "preference_updates": {
-    "city": "北京",
-    "districts": ["朝阳区", "海淀区"],
-    "budget_min": 3000,
-    "budget_max": 6000,
-    "room_types": ["一室一厅"],
-    "rental_mode": "整租",
-    "commute_location": "国贸",
-    "max_commute_minutes": 45
-  }
-}
-```
-
-Studio 调试默认使用 `.env` 的 `CHAT_USER_ID`。正式调用时应在 State 或
-`configurable.user_id` 中提供真实用户编号。
-
-历史话题摘要存储在 `public.conversation_topic_memory`，包括话题、摘要、重要事实、
-原始消息标识和 `vector(1024)`。表结构和HNSW余弦索引也位于
-`借鉴/sql/postgresql_schema.sql`。
-
-## 5. Docker
-
-使用 LangGraph CLI 按官方方式构建 Agent Server 镜像：
+离线单元测试使用假模型和假数据库工具，不消耗 DeepSeek Token：
 
 ```bash
 source .venv/bin/activate
-langgraph build --api-version 0.12.4 -t intelligent-customer-service:dev
+python -m unittest discover -s tests/unit_tests -p "test_*.py"
 ```
 
-`langgraph.json` 使用Debian基础镜像，并在构建阶段安装Playwright Chromium及其
-系统依赖；Wolfi镜像不适合当前浏览器运行需求。
+## 稳定性与安全边界
 
-生产形态的 Agent Server 还需要 PostgreSQL、Redis，以及相应的 LangSmith/LangGraph 授权配置。日常开发优先使用 `langgraph dev`。
+- 所有 DeepSeek 调用统一使用 `DEEPSEEK_REQUEST_TIMEOUT` 和
+  `DEEPSEEK_MAX_RETRIES`；
+- Ollama Embedding、视觉预热和视觉识别分别使用 8、10、30 秒的独立超时，
+  不可用时尽快进入降级路径；
+- 直接问答、信息收集和联网总结失败时返回固定降级消息，不让图异常退出；
+- 偏好读取或保存失败不会阻断推荐、预订和订单业务；
+- 视觉模型可用就使用，不可用时自动退回文本证据；
+- 入住日期必须晚于当天，退房日期必须晚于入住日期；
+- 查询子图限制表白名单、单条只读语句和最大返回行数；
+- 订单查询与取消始终绑定当前 `user_id`；
+- 下单使用参数化 SQL 和可串行化事务，取消订单使用原子条件更新。
+
+这些边界用于提升演示项目的可靠性，但不能替代生产环境中的鉴权、审计、限流、密钥
+管理、数据库迁移和安全测试。
+
+## 主要环境变量
+
+| 变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `DEEPSEEK_MODEL` | `deepseek-chat` | 对话模型 |
+| `DEEPSEEK_REQUEST_TIMEOUT` | `60` | 单次 LLM 请求超时（秒） |
+| `DEEPSEEK_MAX_RETRIES` | `1` | LLM 自动重试次数 |
+| `POSTGRES_URI` | — | PostgreSQL 连接地址 |
+| `CHAT_USER_ID` | — | Studio/Web 调试用户 |
+| `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Ollama 服务地址 |
+| `OLLAMA_EMBEDDING_MODEL` | `qwen3-embedding:0.6b` | 话题向量模型 |
+| `OLLAMA_EMBEDDING_TIMEOUT` | `8` | 向量请求超时（秒） |
+| `OLLAMA_VISION_MODEL` | `qwen3-vl:4b-instruct` | 网页截图识别模型 |
+| `OLLAMA_VISION_WARMUP_TIMEOUT` | `10` | 视觉模型预热超时（秒） |
+| `OLLAMA_VISION_TIMEOUT` | `30` | 单次视觉识别超时（秒） |
+| `ANYSEARCH_API_KEY` | — | 联网搜索密钥 |
+| `WEB_SCREENSHOT_RETENTION` | `none` | 截图保留策略：`none/disk/state` |
+
+完整配置见 [.env.example](.env.example)。
 
 ## 项目结构
 
 ```text
 .
-├── langgraph.json
-├── pyproject.toml
+├── langgraph.json                 # Agent Server 与图注册配置
+├── pyproject.toml                 # Python 项目和依赖
 ├── src/agent/
-│   ├── common/                 # 公共配置、模型工厂、视觉客户端和 PostgreSQL 仓储
-│   ├── node/                   # 上下文、信息收集、联网搜索和偏好保存节点
-│   ├── state/                  # 公共状态与业务状态
-│   ├── general_qa.py               # 常规问答子图编排
-│   ├── information_collection.py  # 信息收集子图编排
-│   ├── web_search.py              # 联网搜索子图编排
-│   └── preferences.py             # 偏好保存图编排
-├── src/test/
-│   └── search_graph.py            # LangSmith 搜索问答调试图
-├── tests/unit_tests/
-├── .env.example
-└── ../借鉴/sql/                    # 数据库表结构、原始数据和导入器
+│   ├── common/                    # LLM、数据库、搜索、视觉和记忆适配器
+│   ├── graph/                     # 主图与业务子图编排
+│   ├── node/                      # 节点实现
+│   └── state/                     # 图状态及输入/输出 Schema
+├── tests/unit_tests/              # 离线单元测试
+├── web/                           # 示例聊天页面与轻量代理服务
+├── docs/                          # 设计文档
+└── .env.example                   # 环境变量模板
 ```
+
+## 当前限制
+
+- 仓库不包含生产房源数据，需要自行准备 `house` 表；
+- 推荐结果尚未加入语义排序、通勤路线计算和实时库存服务；
+- 网页视觉分析只读取页面顶部可视区域；
+- 正式部署前仍需补充认证授权、数据库迁移、限流和 checkpoint 清理策略。

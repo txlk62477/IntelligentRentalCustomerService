@@ -267,10 +267,14 @@ class WebSearchSubgraphTests(unittest.TestCase):
         self.assertEqual(result["query"], "上海后天天气")
         search_tool.invoke.assert_called_once_with({"query": "上海后天天气"})
 
-    def test_vision_warmup_failure_stops_before_anysearch(self) -> None:
-        """视觉模型无法预热时不应继续调用 AnySearch。"""
+    def test_vision_warmup_failure_keeps_anysearch_text_fallback(self) -> None:
+        """视觉模型无法预热时仍应继续调用 AnySearch。"""
 
         search_tool = Mock()
+        search_tool.invoke.return_value = json.dumps(
+            [{"rank": 1, "title": "摘要", "url": "https://example.com", "content": "正文"}],
+            ensure_ascii=False,
+        )
 
         def reject_warmup() -> None:
             raise RuntimeError("视觉模型预热失败")
@@ -281,18 +285,29 @@ class WebSearchSubgraphTests(unittest.TestCase):
                 vision_warmup=reject_warmup,
             )
 
-        self.assertIn("视觉模型不可用", result["search_error"])
-        self.assertEqual(result["search_results"], [])
-        search_tool.invoke.assert_not_called()
+        self.assertEqual(result["search_error"], "")
+        self.assertEqual(result["vision_error"], "RuntimeError: 视觉模型预热失败")
+        self.assertTrue(result["search_results"][0]["vision_unavailable"])
+        search_tool.invoke.assert_called_once()
 
-    def test_vision_warmup_failure_ends_web_search_graph(self) -> None:
-        """预检失败应让联网子图直接输出错误，不进入页面处理。"""
+    def test_vision_warmup_failure_ends_web_search_graph_after_anysearch(self) -> None:
+        """预检失败时先走 AnySearch，再由文本证据继续处理。"""
 
         vision_client = Mock()
         vision_client.warm_up.side_effect = RuntimeError(
             "视觉模型预热失败"
         )
         page_reader = Mock()
+        page_reader.side_effect = lambda page, *, capture_screenshot: {
+            **page,
+            "browser_status": "failed",
+            "rendered_text": "",
+            "json_responses": [],
+            "browser_error": "Playwright unavailable",
+            "screenshot_status": "failed",
+            "screenshot_base64": "",
+            "screenshot_error": "",
+        }
         page_nodes = WebPageProcessingNodes(
             page_reader=page_reader,
             vision_factory=lambda: vision_client,
@@ -302,15 +317,19 @@ class WebSearchSubgraphTests(unittest.TestCase):
             name="test_vision_warmup_failure",
         )
         search_tool = Mock()
+        search_tool.invoke.return_value = json.dumps(
+            [{"rank": 1, "title": "摘要", "url": "https://example.com", "content": "正文"}],
+            ensure_ascii=False,
+        )
 
         with patch.object(web_search_nodes, "anysearch_web_search", search_tool):
             result = graph.invoke(
                 {"messages": [HumanMessage(content="查询最新天气")]}
             )
 
-        self.assertIn("视觉模型不可用", result["search_error"])
-        search_tool.invoke.assert_not_called()
-        page_reader.assert_not_called()
+        self.assertEqual(result["search_error"], "")
+        search_tool.invoke.assert_called_once()
+        page_reader.assert_called_once()
 
     def test_all_browser_reads_failed_sets_search_error(self) -> None:
         """所有文本、JSON和视觉证据都失败时，应交给父图安全降级。"""
@@ -335,6 +354,40 @@ class WebSearchSubgraphTests(unittest.TestCase):
         )
 
         self.assertIn("均不可用", result["search_error"])
+
+    def test_anysearch_content_or_snippet_is_usable_when_playwright_fails(self) -> None:
+        result = web_search_nodes.finalize_webpages(
+            {
+                "page_results": [
+                    {
+                        "rank": 1,
+                        "title": "失败页面",
+                        "url": "https://example.com/failure",
+                        "browser_status": "failed",
+                        "rendered_text": "",
+                        "json_responses": [],
+                        "content": "AnySearch 原始正文",
+                        "snippet": "AnySearch 摘要",
+                    }
+                ]
+            }
+        )
+
+        self.assertEqual(result["search_error"], "")
+
+    def test_final_answer_failure_returns_ai_fallback(self) -> None:
+        model = Mock()
+        model.invoke.side_effect = TimeoutError("summary timeout")
+        with patch.object(web_search_nodes, "build_chat_model", return_value=model):
+            result = web_search_nodes.generate_answer(
+                {
+                    "query": "测试问题",
+                    "browser_results": [{"content": "AnySearch 正文"}],
+                }
+            )
+
+        self.assertEqual(result["messages"][0].type, "ai")
+        self.assertIn("总结服务暂时不可用", result["messages"][0].content)
 
 
 if __name__ == "__main__":

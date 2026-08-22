@@ -88,6 +88,8 @@ class RentalBookingNodes:
         except ValueError:
             errors.append("入住/退房日期格式不正确")
         else:
+            if in_date <= date.today():
+                errors.append("入住日期必须晚于今天")
             if out_date <= in_date:
                 errors.append("退房日期必须晚于入住日期")
 
@@ -274,7 +276,10 @@ class RentalBookingNodes:
             status = "information_incomplete"
             missing = list(state.get("missing_required_fields", []))
             labels = [BOOKING_REQUIRED_FIELDS.get(name, name) for name in missing]
-            error = "仍缺少必要信息：" + "、".join(labels)
+            if state.get("collection_error"):
+                error = "信息收集服务暂时不可用，请稍后重新发起预订"
+            else:
+                error = "仍缺少必要信息：" + "、".join(labels)
         elif status == "validating_house":
             query_status = state.get("query_status")
             if query_status == "empty":

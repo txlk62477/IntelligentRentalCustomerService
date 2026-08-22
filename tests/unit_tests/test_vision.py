@@ -22,6 +22,8 @@ class OllamaVisionClientTests(unittest.TestCase):
         client = OllamaVisionClient(
             base_url="http://ollama.test:11434",
             model="qwen3-vl:4b-instruct",
+            timeout=30.0,
+            warmup_timeout=10.0,
         )
 
         client.warm_up()
@@ -33,7 +35,7 @@ class OllamaVisionClientTests(unittest.TestCase):
                 "stream": False,
                 "keep_alive": "10m",
             },
-            timeout=120.0,
+            timeout=10.0,
         )
 
     @patch("agent.common.vision.httpx.post")
@@ -53,6 +55,8 @@ class OllamaVisionClientTests(unittest.TestCase):
         client = OllamaVisionClient(
             base_url="http://ollama.test:11434",
             model="qwen3-vl:4b-instruct",
+            timeout=30.0,
+            warmup_timeout=10.0,
         )
 
         result = client.analyze_webpage(
@@ -70,6 +74,7 @@ class OllamaVisionClientTests(unittest.TestCase):
         self.assertFalse(request["stream"])
         self.assertIn("properties", request["format"])
         self.assertIn("现在北京时间几点", request["messages"][0]["content"])
+        self.assertEqual(post.call_args.kwargs["timeout"], 30.0)
 
 
 class ScreenshotRetentionTests(unittest.TestCase):

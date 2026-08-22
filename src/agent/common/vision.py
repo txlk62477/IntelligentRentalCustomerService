@@ -60,17 +60,21 @@ class OllamaVisionClient:
         *,
         base_url: str,
         model: str,
-        timeout: float = 120.0,
+        timeout: float = 30.0,
+        warmup_timeout: float = 10.0,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._model = model.strip()
         self._timeout = timeout
+        self._warmup_timeout = warmup_timeout
         if not self._base_url:
             raise ValueError("OLLAMA_BASE_URL 不能为空")
         if not self._model:
             raise ValueError("OLLAMA_VISION_MODEL 不能为空")
         if timeout <= 0:
             raise ValueError("OLLAMA_VISION_TIMEOUT 必须大于 0")
+        if warmup_timeout <= 0:
+            raise ValueError("OLLAMA_VISION_WARMUP_TIMEOUT 必须大于 0")
 
     def warm_up(self) -> None:
         """主动加载视觉模型，并刷新它在 Ollama 中的保活时间。"""
@@ -83,7 +87,7 @@ class OllamaVisionClient:
                     "stream": False,
                     "keep_alive": "10m",
                 },
-                timeout=self._timeout,
+                timeout=self._warmup_timeout,
             )
             response.raise_for_status()
         except httpx.HTTPError as error:
@@ -160,5 +164,8 @@ def get_vision_client() -> OllamaVisionClient:
     return OllamaVisionClient(
         base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
         model=os.getenv("OLLAMA_VISION_MODEL", "qwen3-vl:4b-instruct"),
-        timeout=float(os.getenv("OLLAMA_VISION_TIMEOUT", "120")),
+        timeout=float(os.getenv("OLLAMA_VISION_TIMEOUT", "30")),
+        warmup_timeout=float(
+            os.getenv("OLLAMA_VISION_WARMUP_TIMEOUT", "10")
+        ),
     )

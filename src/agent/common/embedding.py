@@ -35,6 +35,8 @@ class OllamaEmbeddingClient:
             raise ValueError("OLLAMA_BASE_URL 不能为空")
         if not self._model:
             raise ValueError("OLLAMA_EMBEDDING_MODEL 不能为空")
+        if timeout <= 0:
+            raise ValueError("OLLAMA_EMBEDDING_TIMEOUT 必须大于 0")
 
     def embed(self, text: str) -> list[float]:
         """为一段非空文本生成固定维度向量。"""
@@ -85,4 +87,5 @@ def get_embedding_client() -> OllamaEmbeddingClient:
     return OllamaEmbeddingClient(
         base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
         model=os.getenv("OLLAMA_EMBEDDING_MODEL", "qwen3-embedding:0.6b"),
+        timeout=float(os.getenv("OLLAMA_EMBEDDING_TIMEOUT", "8")),
     )

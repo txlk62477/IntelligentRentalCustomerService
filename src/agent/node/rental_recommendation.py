@@ -218,13 +218,17 @@ class RentalRecommendationNodes:
             "budget_max": "最高月租预算",
         }
         names = "、".join(labels.get(field, field) for field in missing)
+        if state.get("collection_error"):
+            message = "信息收集服务暂时不可用，请稍后重新发起推荐。"
+        else:
+            message = (
+                f"暂时无法查询房源，因为仍缺少必要信息：{names}。"
+                "请补充后重新发起推荐。"
+            )
         return {
             "messages": [
                 AIMessage(
-                    content=(
-                        f"暂时无法查询房源，因为仍缺少必要信息：{names}。"
-                        "请补充后重新发起推荐。"
-                    )
+                    content=message
                 )
             ],
             "recommendation_status": "failed",

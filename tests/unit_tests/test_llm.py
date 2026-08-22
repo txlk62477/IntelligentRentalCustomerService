@@ -16,6 +16,8 @@ class ChatModelTests(unittest.TestCase):
             "DEEPSEEK_BASE_URL": "https://api.deepseek.com",
             "DEEPSEEK_MODEL": "deepseek-chat",
             "MAX_OUTPUT_TOKENS": "2048",
+            "DEEPSEEK_REQUEST_TIMEOUT": "37",
+            "DEEPSEEK_MAX_RETRIES": "2",
         }
 
         with patch.dict(os.environ, environment, clear=False):
@@ -26,8 +28,9 @@ class ChatModelTests(unittest.TestCase):
         self.assertEqual(
             str(model.api_base).rstrip("/"), "https://api.deepseek.com"
         )
+        self.assertEqual(model.request_timeout, 37.0)
+        self.assertEqual(model.max_retries, 2)
 
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -21,6 +21,8 @@ class WebSearchState(MessagesState):
     page_results: Annotated[list[dict[str, Any]], operator.add]
     # 外部搜索或网页读取失败时保存简化错误，供父图决定如何降级。
     search_error: NotRequired[str]
+    # 视觉模型不可用时的增强能力错误；不影响 AnySearch 文本兜底。
+    vision_error: NotRequired[str]
 
 
 class WebSearchInput(MessagesState):

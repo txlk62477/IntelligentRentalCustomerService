@@ -36,3 +36,4 @@ class PreferenceState(TypedDict, total=False):
     preference_load_error: str
     preference_extraction_error: str
     preferences_saved: NotRequired[bool]
+    preference_save_error: NotRequired[str]

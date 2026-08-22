@@ -294,6 +294,7 @@ class PreferenceLoadingTests(unittest.TestCase):
         )
 
         self.assertEqual(result["user_preferences"], {})
+        self.assertEqual(result["user_id"], "lk")
         self.assertIn("Store不可用", result["preference_load_error"])
 
 

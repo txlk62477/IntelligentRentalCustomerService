@@ -2,7 +2,7 @@
 
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import Runtime
@@ -133,6 +133,25 @@ class SavePreferencesNodeTests(unittest.TestCase):
         self.assertEqual(item.value["city"], "合肥")
         self.assertTrue(result["preferences_saved"])
         self.assertEqual(result["preference_clear_fields"], [])
+
+    def test_store_failure_is_fail_open_and_clears_pending_delta(self) -> None:
+        store = Mock()
+        store.get.side_effect = RuntimeError("Store暂时不可用")
+
+        result = save_preferences(
+            {
+                "preference_updates": {"city": "上海"},
+                "preference_clear_fields": ["districts"],
+            },
+            {"configurable": {"user_id": "user-1"}},
+            Runtime(store=store),
+        )
+
+        self.assertFalse(result["preferences_saved"])
+        self.assertEqual(result["user_id"], "user-1")
+        self.assertEqual(result["preference_updates"], {})
+        self.assertEqual(result["preference_clear_fields"], [])
+        self.assertIn("Store暂时不可用", result["preference_save_error"])
 
 class PreferenceExtractionNodeTests(unittest.TestCase):
     def test_sends_all_messages_from_current_turn_to_model(self) -> None:

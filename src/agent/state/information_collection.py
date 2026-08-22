@@ -16,6 +16,7 @@ class CollectionState(MessagesState):
     missing_required_fields: NotRequired[list[str]]  # 尚未收集的必要字段名
     llm_call_count: NotRequired[int]  # 已执行的结构化抽取次数
     max_llm_calls: NotRequired[int]  # 本业务允许的最大抽取次数
+    collection_error: NotRequired[str]  # 结构化抽取失败原因
 
 
 class RecommendCollectionState(CollectionState):

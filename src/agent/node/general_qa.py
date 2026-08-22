@@ -162,18 +162,25 @@ class GeneralQANodes:
     def generate_direct_answer(self, state: GeneralQAState) -> dict[str, list]:
         """使用处理后的上下文直接回答，不读取完整历史消息。"""
 
-        response = self._model_factory().invoke(
-            [
-                SystemMessage(
-                    content=(
-                        "你是智能客服中的常规问答助手。请结合给出的有效上下文，用中文"
-                        "直接回答用户当前问题。不要声称已经联网，不要编造来源；如果问题"
-                        "实际依赖无法确认的最新信息，应明确说明信息可能需要联网核实。"
-                    )
-                ),
-                *_model_context(state),
-            ]
-        )
+        try:
+            response = self._model_factory().invoke(
+                [
+                    SystemMessage(
+                        content=(
+                            "你是智能客服中的常规问答助手。请结合给出的有效上下文，用中文"
+                            "直接回答用户当前问题。不要声称已经联网，不要编造来源；如果问题"
+                            "实际依赖无法确认的最新信息，应明确说明信息可能需要联网核实。"
+                        )
+                    ),
+                    *_model_context(state),
+                ]
+            )
+        except Exception:
+            # 直接回答是非关键增强能力，LLM 超时或服务异常时仍返回可理解的
+            # 用户消息，避免图以异常结束。
+            response = AIMessage(
+                content="抱歉，当前问答服务暂时不可用，请稍后重试。"
+            )
         return {"messages": [response]}
 
     def generate_search_failure_answer(

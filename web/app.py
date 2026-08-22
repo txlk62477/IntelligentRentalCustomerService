@@ -191,18 +191,30 @@ def _handle_stream_event(event_name: str, raw: str) -> None:
     if event_type == "metadata" and isinstance(data, dict):
         _log(f"[图] 运行: {str(data.get('run_id', ''))[:8]}")
     elif event_type == "updates" and isinstance(data, dict):
-        for node, output in data.items():
-            if node == "__interrupt__":
-                for item in output or []:
-                    value = item.get("value") if isinstance(item, dict) else item
-                    # 中断内容需要完整展示，不能使用 300 字摘要。
-                    detail = json.dumps(value, ensure_ascii=False, default=str)
-                    _log(f"[图]   ◀── 中断: {detail}")
+        # updates 会经过当前图的公共输出 Schema 过滤。内部字段全部被隐藏时，
+        # Agent Server 会发送 {node: null}，因此这里只处理不会被 tasks 替代的中断。
+        for item in data.get("__interrupt__", []) or []:
+            value = item.get("value") if isinstance(item, dict) else item
+            # 中断内容需要完整展示，不能使用 300 字摘要。
+            detail = json.dumps(value, ensure_ascii=False, default=str)
+            _log(f"[图]   ◀── 中断: {detail}")
+    elif event_type == "tasks":
+        # tasks 是节点真实的生命周期事件：开始事件带 input，完成事件带
+        # result/error，结果不会因为父图或子图的公共输出 Schema 变成 null。
+        tasks = data if isinstance(data, list) else [data]
+        for task in tasks:
+            if not isinstance(task, dict):
                 continue
-
+            node = task.get("name")
+            if not isinstance(node, str) or not node:
+                continue
             node_path = " / ".join([*namespace, node])
-            _log(f"[图] ──▶ {node_path}")
-            _log(f"[图]     输出: {_summarize(output)}")
+            if "input" in task:
+                _log(f"[图] ──▶ {node_path}")
+            if task.get("error"):
+                _log(f"[图]     错误: {_summarize(task['error'])}")
+            elif "result" in task:
+                _log(f"[图]     结果: {_summarize(task['result'])}")
     elif event_type == "error":
         _log(f"[图] 执行错误: {_summarize(data)}")
 
@@ -394,12 +406,19 @@ def _list_text(value: object) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def _rental_parameters(data: dict) -> str:
-    """只格式化租房业务白名单字段。"""
+def _rental_parameters(
+    data: dict,
+    *,
+    use_stored_preferences: bool = False,
+) -> str:
+    """格式化租房业务白名单字段，并显式选择长期偏好或本轮状态。"""
 
-    source = data.get("user_preferences")
-    if not isinstance(source, dict):
-        source = data
+    stored = data.get("user_preferences")
+    source = (
+        stored
+        if use_stored_preferences and isinstance(stored, dict)
+        else data
+    )
     parts: list[str] = []
     city = _list_text(source.get("city"))
     districts = _list_text(source.get("districts"))
@@ -490,8 +509,15 @@ def _progress_detail(node: str, data: object) -> str:
     if not isinstance(data, dict):
         return PROGRESS_DESCRIPTIONS[node]
 
+    if node == "load_preferences":
+        parameters = _rental_parameters(
+            data,
+            use_stored_preferences=True,
+        )
+        if parameters:
+            return f"当前条件：{parameters}"
+
     if node in {
-        "load_preferences",
         "extract_current_requirements",
         "prepare_house_query_request",
     }:
@@ -639,6 +665,7 @@ def iter_chat_events(message: str, thread_id: str | None) -> Iterator[dict]:
         "stream_subgraphs": True,
     }
     started_progress: set[str] = set()
+    completed_progress: set[str] = set()
     progress_inputs: dict[str, dict] = {}
     emitted_interrupt = False
     streamed_answer = False
@@ -666,16 +693,6 @@ def iter_chat_events(message: str, thread_id: str | None) -> Iterator[dict]:
                     "text": _interrupt_text(interrupt_data),
                     "interrupt": interrupt_data,
                 }
-            for node in data:
-                if node in PROGRESS_LABELS:
-                    started_progress.add(node)
-                    output = data[node]
-                    input_data = progress_inputs.get(node, {})
-                    if isinstance(output, dict):
-                        progress_data = {**input_data, **output}
-                    else:
-                        progress_data = output
-                    yield _progress_event(node, progress_data, completed=True)
             continue
 
         if kind == "tasks":
@@ -684,8 +701,8 @@ def iter_chat_events(message: str, thread_id: str | None) -> Iterator[dict]:
                 if not isinstance(task, dict):
                     continue
                 node = task.get("name")
-                # tasks 同时包含开始和完成事件；完成参数由
-                # 更稳定的 updates 事件更新，这里只处理首次开始。
+                # tasks 同时包含开始和完成事件。完成事件的 result 是节点真实
+                # 返回值，不受图公共输出 Schema 对 updates 的过滤。
                 if (
                     node in PROGRESS_LABELS
                     and "input" in task
@@ -699,6 +716,23 @@ def iter_chat_events(message: str, thread_id: str | None) -> Iterator[dict]:
                         node,
                         task_input,
                         completed=False,
+                    )
+                if (
+                    node in PROGRESS_LABELS
+                    and "result" in task
+                    and node not in completed_progress
+                ):
+                    completed_progress.add(node)
+                    task_result = task.get("result")
+                    input_data = progress_inputs.get(node, {})
+                    if isinstance(task_result, dict):
+                        progress_data = {**input_data, **task_result}
+                    else:
+                        progress_data = task_result
+                    yield _progress_event(
+                        node,
+                        progress_data,
+                        completed=True,
                     )
             continue
 

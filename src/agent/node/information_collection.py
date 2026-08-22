@@ -61,19 +61,32 @@ class InformationCollectionNodes:
         messages: list[AnyMessage] = [SystemMessage(content=prompt)]
         messages.extend(state.get("messages", []))
 
-        # DeepSeek 使用工具调用返回 Pydantic 结构，避免发送其接口不支持的
-        # OpenAI 原生 response_format。
-        structured_model = self._model_factory().with_structured_output(
-            self._extraction_schema,
-            method="function_calling",
-        )
-        result = structured_model.invoke(messages)
-        if isinstance(result, BaseModel):
-            extracted = result.model_dump(exclude_none=True)
-        elif isinstance(result, Mapping):
-            extracted = dict(result)
-        else:
-            raise TypeError("结构化抽取结果必须是 Pydantic 模型或字典")
+        try:
+            # DeepSeek 使用工具调用返回 Pydantic 结构，避免发送其接口不支持的
+            # OpenAI 原生 response_format。
+            structured_model = self._model_factory().with_structured_output(
+                self._extraction_schema,
+                method="function_calling",
+            )
+            result = structured_model.invoke(messages)
+            if isinstance(result, BaseModel):
+                extracted = result.model_dump(exclude_none=True)
+            elif isinstance(result, Mapping):
+                extracted = dict(result)
+            else:
+                raise TypeError("结构化抽取结果必须是 Pydantic 模型或字典")
+        except Exception as error:
+            # LLM 不可用时结束本轮收集，不再反复 interrupt；业务父图会根据
+            # collection_error 生成稳定的降级提示。
+            return {
+                "collection_status": "incomplete",
+                "missing_required_fields": find_missing_required_fields(
+                    state, self._spec
+                ),
+                "llm_call_count": self._spec.max_llm_calls,
+                "max_llm_calls": self._spec.max_llm_calls,
+                "collection_error": f"{type(error).__name__}: {error}",
+            }
 
         # 只合并本业务声明过且非空的字段。模型没有提到的字段不会覆盖旧值。
         update = {
@@ -82,6 +95,7 @@ class InformationCollectionNodes:
             if name in self._spec.all_fields and not is_missing(value)
         }
         update["llm_call_count"] = int(state.get("llm_call_count", 0)) + 1
+        update["collection_error"] = ""
         return update
 
     def ask_for_missing_information(

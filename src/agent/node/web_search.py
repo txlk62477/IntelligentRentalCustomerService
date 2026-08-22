@@ -12,7 +12,7 @@ from typing import Any, Literal
 from uuid import uuid4
 from threading import BoundedSemaphore
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.types import Overwrite
 
 from agent.common.anysearch import anysearch_web_search
@@ -60,15 +60,14 @@ def search_web(
         # page_results 使用列表加法 reducer，Overwrite 用于开始新一轮时彻底清空。
         "page_results": Overwrite(value=[]),
     }
+    vision_error = ""
     try:
         warm_up = vision_warmup or (lambda: get_vision_client().warm_up())
         warm_up()
     except Exception as error:
-        return {
-            **reset,
-            "search_results": [],
-            "search_error": f"视觉模型不可用：{type(error).__name__}: {error}",
-        }
+        # 视觉识别是增强能力，不是搜索硬依赖。继续调用 AnySearch，并在
+        # 每条结果上标记跳过视觉，避免页面子图重复尝试同一个不可用模型。
+        vision_error = f"{type(error).__name__}: {error}"
     try:
         # 使用工具的 invoke 接口，使搜索作为独立 Tool Run 出现在 LangSmith 中。
         raw_results = anysearch_web_search.invoke({"query": query})
@@ -78,17 +77,25 @@ def search_web(
             **reset,
             "search_results": [],
             "search_error": f"AnySearch 搜索失败：{type(error).__name__}: {error}",
+            "vision_error": vision_error,
         }
     if not search_results:
         return {
             **reset,
             "search_results": [],
             "search_error": "AnySearch 没有返回搜索结果",
+            "vision_error": vision_error,
         }
+    if vision_error:
+        search_results = [
+            {**result, "vision_unavailable": True}
+            for result in search_results
+        ]
     return {
         **reset,
         "search_results": search_results,
         "search_error": "",
+        "vision_error": vision_error,
     }
 
 
@@ -173,7 +180,9 @@ class WebPageProcessingNodes:
             }
         )
 
-        if screenshot and result.get("screenshot_status") == "success":
+        if result.get("vision_unavailable"):
+            result["vision_error"] = "视觉模型不可用，已跳过视觉识别"
+        elif screenshot and result.get("screenshot_status") == "success":
             try:
                 with self._vision_gate:
                     evidence = self._vision_factory().analyze_webpage(
@@ -259,6 +268,8 @@ def finalize_webpages(state: WebSearchState) -> dict[str, Any]:
         for result in results
         if str(result.get("rendered_text", "")).strip()
         or result.get("json_responses")
+        or str(result.get("content", "")).strip()
+        or str(result.get("snippet", "")).strip()
         or (
             result.get("vision_status") == "success"
             and result.get("vision_relevant")
@@ -297,35 +308,41 @@ def generate_answer(state: WebSearchState) -> dict[str, list]:
         ensure_ascii=False,
         indent=2,
     )
-    response = build_chat_model().invoke(
-        [
-            SystemMessage(
-                content=(
-                    "你是联网搜索问答助手，只能根据提供的搜索结果回答。"
-                    "证据优先级为：第一，网页加载得到的 json_responses；第二，视觉模型"
-                    "从截图提取的 vision_description，尤其是动态时间、价格、状态、"
-                    "图表和Canvas内容；第三，Playwright提取的 rendered_text；第四，"
-                    "AnySearch的 content 和 snippet。"
-                    "JSON与视觉结果一致时可视为强证据。视觉动态值与静态正文冲突时，"
-                    "可以提高视觉结果权重，但要考虑OCR误读；视觉与JSON冲突时不能"
-                    "直接猜测，应结合其他来源交叉验证。只有单张截图提供关键数字且"
-                    "无法验证时，要明确说明这是页面显示值。"
-                    "同一网页中，正文前半部分通常更接近主要答案，应优先提取其中与"
-                    "用户问题直接相关的内容；正文后半部分常包含导航、广告、推荐和"
-                    "其他功能，应降低参考权重，但不能仅因位置靠后就完全忽略。"
-                    "每次只给出一个综合结论，不要按不同来源返回多个答案。"
-                    "如果多个来源的关键事实冲突严重且无法判断，不要猜测，也不要给出"
-                    "具体答案，只说明暂时无法确认并提供参考来源。"
-                    "无法确认的信息要明确说明。回答中的事实使用 [1]、[2] 等编号标注"
-                    "来源，最后列出对应的标题和 URL。"
-                )
-            ),
-            HumanMessage(
-                content=(
-                    f"用户问题：{state['query']}\n\n"
-                    f"搜索结果：\n{sources}"
-                )
-            ),
-        ]
-    )
+    try:
+        response = build_chat_model().invoke(
+            [
+                SystemMessage(
+                    content=(
+                        "你是联网搜索问答助手，只能根据提供的搜索结果回答。"
+                        "证据优先级为：第一，网页加载得到的 json_responses；第二，视觉模型"
+                        "从截图提取的 vision_description，尤其是动态时间、价格、状态、"
+                        "图表和Canvas内容；第三，Playwright提取的 rendered_text；第四，"
+                        "AnySearch的 content 和 snippet。"
+                        "JSON与视觉结果一致时可视为强证据。视觉动态值与静态正文冲突时，"
+                        "可以提高视觉结果权重，但要考虑OCR误读；视觉与JSON冲突时不能"
+                        "直接猜测，应结合其他来源交叉验证。只有单张截图提供关键数字且"
+                        "无法验证时，要明确说明这是页面显示值。"
+                        "同一网页中，正文前半部分通常更接近主要答案，应优先提取其中与"
+                        "用户问题直接相关的内容；正文后半部分常包含导航、广告、推荐和"
+                        "其他功能，应降低参考权重，但不能仅因位置靠后就完全忽略。"
+                        "每次只给出一个综合结论，不要按不同来源返回多个答案。"
+                        "如果多个来源的关键事实冲突严重且无法判断，不要猜测，也不要给出"
+                        "具体答案，只说明暂时无法确认并提供参考来源。"
+                        "无法确认的信息要明确说明。回答中的事实使用 [1]、[2] 等编号标注"
+                        "来源，最后列出对应的标题和 URL。"
+                    )
+                ),
+                HumanMessage(
+                    content=(
+                        f"用户问题：{state['query']}\n\n"
+                        f"搜索结果：\n{sources}"
+                    )
+                ),
+            ]
+        )
+    except Exception:
+        # 搜索证据已经保留，最终总结模型失败时仍返回明确的服务降级提示。
+        response = AIMessage(
+            content="抱歉，搜索结果已获取，但当前总结服务暂时不可用，请稍后重试。"
+        )
     return {"messages": [response]}

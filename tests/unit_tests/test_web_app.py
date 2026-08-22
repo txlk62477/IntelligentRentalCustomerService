@@ -119,7 +119,11 @@ class WebChatStreamTests(unittest.TestCase):
 
         initial = {"values": {"messages": []}, "interrupts": []}
         final = {"values": {"messages": [{"type": "ai", "content": "完成"}]}, "interrupts": []}
-        agent_events = (("updates", {"generate_sql": {"sql": "SELECT secret"}}),)
+        agent_events = (("tasks", {
+            "name": "generate_sql",
+            "error": None,
+            "result": {"sql": "SELECT secret"},
+        }),)
         with (
             patch.object(app, "get_json", side_effect=[initial, final]),
             patch.object(app, "_iter_agent_events", return_value=iter(agent_events)),
@@ -159,6 +163,31 @@ class WebChatStreamTests(unittest.TestCase):
             "当前条件：合肥 · 包河区 · 预算 2000–4000 元/月",
         )
         self.assertNotIn("lk", str(event))
+
+    def test_query_progress_prefers_confirmed_turn_over_stored_preferences(self) -> None:
+        """查询准备必须展示本轮确认条件，不能退回长期偏好。"""
+
+        event = app._progress_event(
+            "prepare_house_query_request",
+            {
+                "city": "上海",
+                "districts": ["黄浦区"],
+                "budget_min": 1000,
+                "budget_max": 3000,
+                "user_preferences": {
+                    "city": "合肥",
+                    "districts": ["包河区", "肥西", "蜀山"],
+                    "budget_min": 1000,
+                    "budget_max": 3000,
+                },
+            },
+            completed=True,
+        )
+
+        self.assertIn("上海", event["detail"])
+        self.assertIn("黄浦区", event["detail"])
+        self.assertNotIn("合肥", event["detail"])
+        self.assertNotIn("包河区", event["detail"])
 
     def test_confirmed_technical_nodes_are_hidden(self) -> None:
         """包装节点、SQL 内部节点和偏好写入节点不对用户展示。"""
@@ -205,10 +234,14 @@ class WebChatStreamTests(unittest.TestCase):
                     "budget_min": 1000, "budget_max": 4000,
                 },
             }),
-            ("updates", {"extract_current_requirements": {
-                "city": "合肥", "districts": ["包河区"],
-                "budget_min": 2000, "budget_max": 4000,
-            }}),
+            ("tasks", {
+                "name": "extract_current_requirements",
+                "error": None,
+                "result": {
+                    "city": "合肥", "districts": ["包河区"],
+                    "budget_min": 2000, "budget_max": 4000,
+                },
+            }),
         )
         with (
             patch.object(app, "get_json", side_effect=[initial, final]),
@@ -234,8 +267,8 @@ class WebChatStreamTests(unittest.TestCase):
 
             def __iter__(self):
                 return iter([
-                    b"event: updates|recommend_rental:task-1\n",
-                    b'data: {"prepare_house_query_request":{"query_status":"pending"}}\n',
+                    b"event: tasks|recommend_rental:task-1\n",
+                    b'data: {"name":"prepare_house_query_request","input":{}}\n',
                     b"\n",
                 ])
 
@@ -247,8 +280,70 @@ class WebChatStreamTests(unittest.TestCase):
         ):
             events = list(app._iter_agent_events("http://agent/runs/stream", {}))
 
-        self.assertEqual(events[0][0], "updates|recommend_rental:task-1")
+        self.assertEqual(events[0][0], "tasks|recommend_rental:task-1")
         self.assertIn("recommend_rental / prepare_house_query_request", output.getvalue())
+
+    def test_terminal_debug_uses_task_result_instead_of_null_update(self) -> None:
+        """公共输出 Schema 过滤 updates 时，终端应显示 tasks 的真实结果。"""
+
+        output = io.StringIO()
+        task_result = app.json.dumps(
+            {
+                "name": "load_preferences",
+                "error": None,
+                "result": {
+                    "user_id": "debug-user",
+                    "user_preferences": {"city": "杭州"},
+                },
+            },
+            ensure_ascii=False,
+        )
+        with patch.object(app, "DEBUG_GRAPH", True), redirect_stdout(output):
+            app._handle_stream_event("updates", '{"load_preferences": null}')
+            app._handle_stream_event("tasks", task_result)
+
+        log = output.getvalue()
+        self.assertNotIn("输出: null", log)
+        self.assertIn("结果:", log)
+        self.assertIn("杭州", log)
+
+    def test_progress_completes_from_task_result_after_null_update(self) -> None:
+        """前端进度应使用 tasks.result，而不是被 null updates 提前完成。"""
+
+        initial = {"values": {"messages": []}, "interrupts": []}
+        final = {
+            "values": {"messages": [{"type": "ai", "content": "完成"}]},
+            "interrupts": [],
+        }
+        agent_events = (
+            ("tasks", {
+                "name": "load_preferences",
+                "input": {"messages": []},
+            }),
+            ("updates", {"load_preferences": None}),
+            ("tasks", {
+                "name": "load_preferences",
+                "error": None,
+                "result": {
+                    "user_id": "debug-user",
+                    "user_preferences": {
+                        "city": "杭州",
+                        "budget_min": 2000,
+                        "budget_max": 3500,
+                    },
+                },
+            }),
+        )
+        with (
+            patch.object(app, "get_json", side_effect=[initial, final]),
+            patch.object(app, "_iter_agent_events", return_value=iter(agent_events)),
+        ):
+            events = list(app.iter_chat_events("你好", "thread-1"))
+
+        progress = [event for event in events if event["type"] == "progress"]
+        self.assertEqual([event["status"] for event in progress], ["running", "completed"])
+        self.assertIn("杭州", progress[-1]["detail"])
+        self.assertIn("2000–3500", progress[-1]["detail"])
 
     def test_interrupt_message_is_not_truncated_in_terminal(self) -> None:
         """中断需要用户响应，因此终端提示也必须完整。"""

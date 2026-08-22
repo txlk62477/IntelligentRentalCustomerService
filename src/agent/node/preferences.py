@@ -242,6 +242,9 @@ def load_preferences(
 ) -> dict[str, Any]:
     """从官方 LangGraph Store 读取跨 Thread 用户偏好。"""
 
+    # 先解析身份，再访问 Store。这样即使 Store 暂时不可用，后续核心业务
+    # 仍能继承 user_id 创建订单、查询订单或执行推荐。
+    user_id = ""
     try:
         user_id = _resolve_user_id(state, config)
         if runtime.store is None:
@@ -259,10 +262,13 @@ def load_preferences(
                 {**item.value, "user_id": user_id}
             ).model_dump(mode="json", exclude_none=True)
     except Exception as error:
-        return {
+        result: dict[str, Any] = {
             "user_preferences": {},
             "preference_load_error": f"{type(error).__name__}: {error}",
         }
+        if user_id:
+            result["user_id"] = user_id
+        return result
     return {
         "user_id": user_id,
         "user_preferences": profile,
@@ -278,47 +284,67 @@ def save_preferences(
     """把明确的偏好增量合并后保存到官方 LangGraph Store。"""
 
     raw_updates = state.get("preference_updates", {})
-    updates = PreferenceUpdatesModel.model_validate(raw_updates).explicit_updates()
     clear_fields = list(dict.fromkeys(state.get("preference_clear_fields", [])))
-    if not updates and not clear_fields:
-        # 没有新增偏好时不访问 Store，也不改变已有 user_preferences。
-        return {"preferences_saved": False}
+    user_id = ""
+    try:
+        updates = PreferenceUpdatesModel.model_validate(
+            raw_updates
+        ).explicit_updates()
+        if not updates and not clear_fields:
+            # 没有新增偏好时不访问 Store，也不改变已有 user_preferences。
+            return {
+                "preferences_saved": False,
+                "preference_save_error": "",
+            }
 
-    user_id = _resolve_user_id(state, config)
-    if runtime.store is None:
-        raise RuntimeError("当前运行环境没有提供 LangGraph Store")
+        user_id = _resolve_user_id(state, config)
+        if runtime.store is None:
+            raise RuntimeError("当前运行环境没有提供 LangGraph Store")
 
-    invalid_clear_fields = set(clear_fields) - set(PREFERENCE_FIELDS)
-    if invalid_clear_fields:
-        raise ValueError(
-            "存在不支持清空的偏好字段："
-            + "、".join(sorted(invalid_clear_fields))
+        invalid_clear_fields = set(clear_fields) - set(PREFERENCE_FIELDS)
+        if invalid_clear_fields:
+            raise ValueError(
+                "存在不支持清空的偏好字段："
+                + "、".join(sorted(invalid_clear_fields))
+            )
+
+        namespace = preference_namespace(user_id)
+        stored_item = runtime.store.get(namespace, PREFERENCE_STORE_KEY)
+        if stored_item is None:
+            merged: dict[str, Any] = {}
+        else:
+            stored_profile = PreferenceProfile.model_validate(
+                {**stored_item.value, "user_id": user_id}
+            )
+            merged = stored_profile.model_dump(exclude={"user_id"})
+
+        for field in clear_fields:
+            merged[field] = None
+        merged.update(updates)
+        # 合并完整快照后再次校验，避免单独更新预算边界造成 min > max。
+        profile = PreferenceProfile.model_validate(
+            {"user_id": user_id, **merged}
         )
-
-    namespace = preference_namespace(user_id)
-    stored_item = runtime.store.get(namespace, PREFERENCE_STORE_KEY)
-    if stored_item is None:
-        merged: dict[str, Any] = {}
-    else:
-        stored_profile = PreferenceProfile.model_validate(
-            {**stored_item.value, "user_id": user_id}
+        profile_value = profile.model_dump(mode="json", exclude_none=True)
+        runtime.store.put(
+            namespace,
+            PREFERENCE_STORE_KEY,
+            profile_value,
+            index=False,
         )
-        merged = stored_profile.model_dump(exclude={"user_id"})
+    except Exception as error:
+        # 偏好是增强能力，不应让推荐、预订和订单查询失败。清空本轮增量，
+        # 避免同一批坏数据在下一轮被自动重复提交。
+        result = {
+            "preference_updates": {},
+            "preference_clear_fields": [],
+            "preferences_saved": False,
+            "preference_save_error": f"{type(error).__name__}: {error}",
+        }
+        if user_id:
+            result["user_id"] = user_id
+        return result
 
-    for field in clear_fields:
-        merged[field] = None
-    merged.update(updates)
-    # 合并完整快照后再次校验，避免单独更新预算边界造成 min > max。
-    profile = PreferenceProfile.model_validate(
-        {"user_id": user_id, **merged}
-    )
-    profile_value = profile.model_dump(mode="json", exclude_none=True)
-    runtime.store.put(
-        namespace,
-        PREFERENCE_STORE_KEY,
-        profile_value,
-        index=False,
-    )
     return {
         "user_id": user_id,
         "user_preferences": profile_value,
@@ -326,6 +352,7 @@ def save_preferences(
         "preference_updates": {},
         "preference_clear_fields": [],
         "preferences_saved": True,
+        "preference_save_error": "",
     }
 
 

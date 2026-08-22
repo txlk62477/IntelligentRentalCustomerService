@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import unittest
+from unittest.mock import Mock, patch
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from agent.common.embedding import EMBEDDING_DIMENSION, OllamaEmbeddingError
+from agent.common.embedding import (
+    EMBEDDING_DIMENSION,
+    OllamaEmbeddingError,
+    get_embedding_client,
+)
 from agent.common.topic_memory import TopicMemory
 from agent.node.context import (
     ContextNodes,
@@ -25,6 +31,29 @@ class FakeEmbeddingClient:
 class FailingEmbeddingClient:
     def embed(self, text: str) -> list[float]:
         raise OllamaEmbeddingError("测试中的Ollama不可用")
+
+
+class OllamaEmbeddingConfigurationTests(unittest.TestCase):
+    @patch("agent.common.embedding.httpx.post")
+    def test_factory_uses_configured_short_timeout(self, post: Mock) -> None:
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "embeddings": [[0.01] * EMBEDDING_DIMENSION]
+        }
+        post.return_value = response
+
+        get_embedding_client.cache_clear()
+        try:
+            with patch.dict(
+                os.environ,
+                {"OLLAMA_EMBEDDING_TIMEOUT": "8"},
+            ):
+                get_embedding_client().embed("测试")
+        finally:
+            get_embedding_client.cache_clear()
+
+        self.assertEqual(post.call_args.kwargs["timeout"], 8.0)
 
 
 class FakeRepository:

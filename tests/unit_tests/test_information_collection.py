@@ -160,6 +160,30 @@ class InformationCollectionGraphTests(unittest.TestCase):
         self.assertEqual(result["llm_call_count"], 2)
         self.assertNotIn("__interrupt__", result)
 
+    def test_llm_failure_finishes_collection_without_repeated_interrupt(self) -> None:
+        class FailingModel:
+            def with_structured_output(self, *_args, **_kwargs):
+                return self
+
+            def invoke(self, _messages):
+                raise TimeoutError("LLM timeout")
+
+        spec = CollectionSpec(required_fields={"city": "租房城市"}, max_llm_calls=3)
+        graph = build_information_collection_graph(
+            state_schema=RecommendCollectionState,
+            extraction_schema=RecommendInformation,
+            spec=spec,
+            model_factory=FailingModel,
+        )
+        result = graph.invoke(
+            {"messages": [HumanMessage(content="我想租房")]},
+            self.config(),
+        )
+
+        self.assertNotIn("__interrupt__", result)
+        self.assertEqual(result["collection_status"], "incomplete")
+        self.assertIn("LLM timeout", result["collection_error"])
+
 
 if __name__ == "__main__":
     unittest.main()

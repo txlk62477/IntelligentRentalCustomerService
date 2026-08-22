@@ -61,5 +61,7 @@ class CustomerServiceState(GeneralQAState):
     preference_extraction_error: NotRequired[str]
     # save_preferences 是否在当前轮实际写入了偏好变更。
     preferences_saved: NotRequired[bool]
+    # 偏好写入失败原因；失败时清空本轮增量但不阻断核心业务。
+    preference_save_error: NotRequired[str]
     # load_preferences 读取 Store 失败的原因；失败时使用空偏好继续执行。
     preference_load_error: NotRequired[str]

@@ -331,6 +331,20 @@ class RentalBookingGraphTests(unittest.TestCase):
         self.assertEqual(result["booking_status"], "input_invalid")
         self.assertIn("日期格式不正确", result["messages"][-1].content)
 
+    def test_past_check_in_date_returns_error_without_database_access(self) -> None:
+        graph = self._graph(
+            FakeBookingModel(
+                [_booking_information(check_in_date="2020-01-01", check_out_date="2020-01-05")]
+            ),
+            FakeBookingSQLTools([]),
+            FakeBookingDB([]),
+        )
+
+        result = self._run_with_internal_state(graph, _booking_input())
+
+        self.assertEqual(result["booking_status"], "input_invalid")
+        self.assertIn("入住日期必须晚于今天", result["messages"][-1].content)
+
     def test_house_not_found_returns_fixed_error(self) -> None:
         tools = FakeBookingSQLTools([""])
         booking_db = FakeBookingDB([])
