@@ -6,5 +6,12 @@ __pycache__
 *.py[cod]
 *.egg-info
 .langgraph_api
-
+.deepseek
+.pytest_cache
+artifacts
+docs
+sql
+tests
+web
+*.log
 
